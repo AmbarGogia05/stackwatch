@@ -1,0 +1,56 @@
+; Copy to ~/.config/stackwatch/hub.ini (chmod 600). Replace YOUR_* and your-tailnet.
+; Values here are for provisioning; /etc/stackwatch/config.ini on the VM is the runtime config.
+[azure]
+location = centralindia
+size = Standard_B2als_v2
+resource_group = stackwatch-hub
+vm = sw-hub
+
+[tailscale]
+suffix = your-tailnet.ts.net
+; Exact login(s), comma separated. Empty allows dashboard reads but no actions from tailnet browsers.
+allowed_logins = YOUR_TAILSCALE_LOGIN
+; Only signed agent ingest and one-time bootstrap links can be made public. Leave off if unsure.
+public_ingest = false
+
+; Optional: uncomment the entire section for Codex with Azure deployment(s).
+; Configure one or more of these deployments. The first configured model below is the default.
+; Names on the left are supported models; values are the deployment names in your account.
+;[codex]
+;account = YOUR_OPENAI_ACCOUNT
+;endpoint = https://YOUR_OPENAI_ACCOUNT.openai.azure.com
+;gpt-6.2-sol = gpt-6.2-sol
+;gpt-6.1-terra = gpt-6.1-terra
+;gpt-6-luna = gpt-6-luna
+
+; Optional VPN. Relative paths are resolved beside this file. Keep profiles out of Git.
+;[vpn]
+;profile = YOUR_VPN_PROFILE.ovpn
+
+[public_ssh]
+enabled = false
+; Prefer your laptop's public egress IPv4 /32. Wider CIDRs or 'any' expose SSH to more clients.
+;source_cidr = YOUR_PUBLIC_IPV4/32
+public_key = ~/.ssh/id_ed25519.pub
+local_port = 18765
+
+[alerts]
+; Optional ntfy.sh topic. Pick a long random string; anyone who guesses it can read alerts.
+ntfy_topic =
+
+; Optional: pre-create signed agent configs. Dynamic agents use `stackwatch hub add NAME`.
+;[agents]
+;names = laptop
+
+; Repeat for each external server. Remove or leave this sample commented if you have no servers.
+;[server:gpu-box]
+;host = YOUR_SERVER_HOSTNAME
+;user = YOUR_SERVER_USER
+;port = 22
+;scheduler = auto
+;claude = false
+;vpn = false
+; For vpn = true with a DNS host, give the server's IPv4 address for the VPN host route:
+;vpn_address = YOUR_SERVER_IPV4
+; Optional laptop SSH alias (can use a jump host). HostName and port must match the values above.
+;laptop_alias = YOUR_LAPTOP_SSH_ALIAS

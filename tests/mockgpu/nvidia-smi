@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$*" in
+  *--query-gpu*) printf '0, GPU-aaa, NVIDIA A100-SXM4-80GB, 97, 61200, 81920, 71\n1, GPU-bbb, NVIDIA A100-SXM4-80GB, 0, 3, 81920, 33\n' ;;
+  *--query-compute-apps*) printf 'GPU-aaa, %s, 61000, python\n' "${MOCK_GPU_PID:-1}" ;;
+esac

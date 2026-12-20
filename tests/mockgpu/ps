@@ -1,0 +1,9 @@
+#!/bin/sh
+# Process behind the matching fake nvidia-smi row.
+if [ "$3" = -p ] && [ "$4" = "$MOCK_GPU_PID" ]; then
+  case "$2" in
+    user=) id -un ;;
+    etimes=) echo 4000 ;;
+    args=) echo 'python train.py' ;;
+  esac
+fi

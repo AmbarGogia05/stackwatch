@@ -1,0 +1,49 @@
+client
+dev swvpn0
+dev-type tun
+route-nopull
+remote-cert-tls server
+pull-filter ignore "ifconfig-ipv6"
+pull-filter ignore "redirect-gateway"
+auth-user-pass /etc/openvpn/stackwatch/login
+auth-nocache
+auth-retry none
+connect-retry 30 60
+resolv-retry infinite
+verb 1
+proto udp
+remote vpn.example.org
+port 1194
+nobind
+persist-key
+persist-tun
+cipher AES-256-GCM
+auth SHA256
+ecdh-curve prime256v1
+tls-version-min 1.2
+tls-ciphersuites TLS_AES_256_GCM_SHA384
+compress lz4-v2
+allow-compression yes
+key-direction 1
+<ca>
+-----BEGIN CERTIFICATE-----
+RklYVFVSRUNB
+-----END CERTIFICATE-----
+</ca>
+<cert>
+-----BEGIN CERTIFICATE-----
+RklYVFVSRUNFUlQ=
+-----END CERTIFICATE-----
+</cert>
+<key>
+FAKE-KEY-MATERIAL
+</key>
+<tls-auth>
+#
+# 2048 bit OpenVPN static key (fixture, not an actual key)
+#
+-----BEGIN OpenVPN Static key V1-----
+0123456789abcdef
+-----END OpenVPN Static key V1-----
+</tls-auth>
+route 192.0.2.10 255.255.255.255 vpn_gateway

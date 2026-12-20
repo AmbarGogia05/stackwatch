@@ -1,0 +1,50 @@
+client
+dev tun
+proto udp
+remote vpn.example.org
+port 1194
+resolv-retry infinite
+ns-cert-type server
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+cipher AES-256-GCM
+auth SHA256
+ecdh-curve prime256v1
+tls-version-min 1.2
+tls-ciphersuites TLS_AES_256_GCM_SHA384
+compress lz4-v2
+allow-compression yes
+key-direction 1
+verb 3
+route-method exe
+route-delay 2
+auth-user-pass
+<ca>
+-----BEGIN CERTIFICATE-----
+RklYVFVSRUNB
+-----END CERTIFICATE-----
+</ca>
+<cert>
+Certificate:
+    Data:
+        Version: 3 (0x2)
+        Signature Algorithm: sha256WithRSAEncryption
+        Issuer: CN=Example Institute
+        Subject: CN=Test <Device>
+-----BEGIN CERTIFICATE-----
+RklYVFVSRUNFUlQ=
+-----END CERTIFICATE-----
+</cert>
+<key>
+FAKE-KEY-MATERIAL
+</key>
+<tls-auth>
+#
+# 2048 bit OpenVPN static key (fixture, not an actual key)
+#
+-----BEGIN OpenVPN Static key V1-----
+0123456789abcdef
+-----END OpenVPN Static key V1-----
+</tls-auth>

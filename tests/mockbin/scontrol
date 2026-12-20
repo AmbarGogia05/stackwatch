@@ -1,0 +1,2 @@
+#!/bin/bash
+cat "$MOCK_DIR/scontrol.txt" 2>/dev/null

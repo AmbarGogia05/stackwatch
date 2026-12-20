@@ -1,0 +1,2 @@
+#!/bin/bash
+if [[ " $* " == *" -x "* ]]; then cat "$MOCK_DIR/pbs_hist_ids.txt" 2>/dev/null; else cat "$MOCK_DIR/pbs_ids.txt" 2>/dev/null; fi
