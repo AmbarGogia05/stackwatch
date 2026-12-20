@@ -58,7 +58,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.10.0"
+VERSION = "0.10.2"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("STACKWATCH_CONFIG", os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "stackwatch", "config.ini"))
@@ -629,7 +629,7 @@ CODEX_TUI_PLACEHOLDER = "Ask Codex to do anything"
 
 
 def _codex_tui_plain(line):
-    return ANSI.sub("", line).replace("\xa0", " ")
+    return ANSI.sub("", line)
 
 
 def _codex_tui_dim_text(line, wanted):
@@ -696,7 +696,7 @@ def _codex_tui_cell_width(value):
 
 
 def _codex_tui_visible_line_matches(actual, expected):
-    return actual.startswith(expected) and not actual[len(expected):].strip()
+    return actual.startswith(expected) and not actual[len(expected):].strip(" ")
 
 
 def _codex_tui_divider(line):
@@ -705,39 +705,48 @@ def _codex_tui_divider(line):
 
 
 def _codex_tui_footer(visible, divider_y):
-    return (divider_y + 1 < len(visible) and
-            visible[divider_y + 1].strip() == "? for shortcuts" and
-            not any(line.strip() for line in visible[divider_y + 2:]))
+    rows = [line for line in visible[divider_y + 1:] if line.strip()]
+    # Codex indents status rows, including wrapped titles and right-aligned hints.
+    # Older screens may have just a bare help-key hint or no status rows.
+    if len(rows) == 1 and rows[0].startswith("? "):
+        return True
+    return all(line.startswith("  ") and not _codex_tui_divider(line) for line in rows)
 
 
-def _codex_tui_has_frame(visible, prompt_y, composer_rows=1):
-    below = prompt_y + composer_rows
-    return (prompt_y > 0 and _codex_tui_divider(visible[prompt_y - 1]) and
-            below < len(visible) and _codex_tui_divider(visible[below]))
+def _codex_tui_draft_end(rows, expected, prompt_x, pane_width):
+    """Return the expected cursor column if the displayed draft matches."""
+    for i, row in enumerate(rows[:-1]):
+        logical, newline, following = expected.partition("\n")
+        if newline and _codex_tui_visible_line_matches(row, logical):
+            expected = following
+            continue
 
+        # At a soft wrap Codex drops the separating spaces. Check that the next
+        # word reaches or crosses the right edge, where Codex wraps to leave
+        # room for the cursor. A short row cannot stand in for a missing newline.
+        chunk = row.rstrip(" ")
+        if not pane_width or not chunk or not logical.startswith(chunk):
+            return None
+        rest = logical[len(chunk):]
+        next_row = rest.lstrip(" ")
+        spaces = len(rest) - len(next_row)
+        word = next_row.split(" ", 1)[0]
+        used = (prompt_x if i == 0 else 2) + _codex_tui_cell_width(chunk)
+        if not spaces or not word or used + spaces + _codex_tui_cell_width(word) < pane_width:
+            return None
+        expected = expected[len(chunk) + spaces:]
 
-def _codex_tui_has_chrome(visible, prompt_y, composer_rows=1):
-    below = prompt_y + composer_rows
-    return (_codex_tui_has_frame(visible, prompt_y, composer_rows) and
-            (_codex_tui_footer(visible, below) or
-             not any(line.strip() for line in visible[below + 1:])))
-
-
-def _codex_tui_cursor_matches(cursor, x, y):
-    if cursor is None:
-        return False
-    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return False
-    return all(isinstance(value, int) and value >= 0 for value in cursor) and tuple(cursor) == (x, y)
+    if "\n" in expected or not _codex_tui_visible_line_matches(rows[-1], expected):
+        return None
+    return (prompt_x if len(rows) == 1 else 2) + _codex_tui_cell_width(expected)
 
 
 def codex_composer_state(capture, cursor=None, expected_draft=None):
     """Classify a Codex TUI capture; only a visible dim placeholder is ready.
 
     `cursor` is a zero-based (x, y) from tmux. It must agree with the prompt
-    caret for `ready`, or the exact end of the visible
-    draft for `matching_draft`. Exact draft matching supports nonblank,
-    unwrapped lines only; ambiguous multiline layouts fail closed.
+    caret for `ready`, or the exact end of the visible draft for
+    `matching_draft`. Only verified word wraps may hide spaces in the draft.
     """
     if not isinstance(capture, str) or not capture:
         return "unknown", "couldn't read the Codex pane"
@@ -754,38 +763,49 @@ def codex_composer_state(capture, cursor=None, expected_draft=None):
     if re.search(r"esc(?:ape)? to (?:interrupt|stop)", screen_text):
         return "busy", "Codex is working; Escape would interrupt it"
 
-    start = max(0, len(raw_lines) - 12)
-    candidates = [(i, _codex_tui_plain(line)) for i, line in enumerate(raw_lines[start:], start)
-                  if CODEX_TUI_PROMPT.match(_codex_tui_plain(line))]
-    if not candidates:
+    if cursor is not None:
+        if (not isinstance(cursor, (tuple, list)) or len(cursor) != 2 or
+                not all(isinstance(value, int) and value >= 0 for value in cursor) or cursor[1] >= len(visible)):
+            return "unknown", "the cursor is outside Codex's composer"
+        cursor = tuple(cursor)
+    # Start at the cursor so a prompt in the transcript or footer cannot be
+    # mistaken for the active one. Continuations belong to the framed prompt.
+    for y in range(cursor[1] if cursor is not None else len(visible) - 1, 0, -1):
+        match = CODEX_TUI_PROMPT.match(visible[y])
+        if match and _codex_tui_divider(visible[y - 1]):
+            break
+    else:
         return "unknown", "couldn't find Codex's visible composer"
-    y, plain = candidates[-1]
-    match = CODEX_TUI_PROMPT.match(plain)
     indent, gap, content = match.groups()
     prompt_x = _codex_tui_cell_width(indent + "\u203a" + gap)
+    actual_lines = [content]
+    tail = y + 1
+    while tail < len(visible) and not _codex_tui_divider(visible[tail]):
+        if not visible[tail].startswith("  "):
+            return "unknown", "the multiline composer layout is not recognized"
+        actual_lines.append(visible[tail][2:])
+        tail += 1
+    if tail >= len(visible) or not _codex_tui_footer(visible, tail):
+        return "unknown", "Codex's composer footer is not recognized"
+
     if content.strip() == CODEX_TUI_PLACEHOLDER:
         if not _codex_tui_dim_text(raw_lines[y], CODEX_TUI_PLACEHOLDER):
             return "unknown", "Codex's placeholder is not visibly dim"
-        if not _codex_tui_has_chrome(visible, y):
-            return "unknown", "Codex's composer footer is not recognized"
+        if len(actual_lines) != 1:
+            return "unknown", "Codex's empty composer spans unexpected rows"
         if expected_draft not in (None, ""):
             return "unknown", "the expected draft is no longer visible"
-        if not _codex_tui_cursor_matches(cursor, prompt_x, y):
+        if cursor != (prompt_x, y):
             return "unknown", "the cursor is outside Codex's empty composer"
         return "ready", ""
 
+    if cursor is not None:
+        x, cursor_y = cursor
+        if not y <= cursor_y < tail or not (prompt_x if cursor_y == y else 2) <= x <= _codex_tui_cell_width(visible[cursor_y]):
+            return "unknown", "the cursor is outside Codex's composer"
     if expected_draft is None:
         if not content.strip():
             return "unknown", "Codex's composer placeholder is not recognized"
-        tail = y + 1
-        while tail < len(visible) and not _codex_tui_divider(visible[tail]):
-            if not visible[tail].startswith("  "):
-                return "unknown", "Codex's composer footer is not recognized"
-            tail += 1
-        if tail >= len(visible) or not _codex_tui_divider(visible[tail]):
-            return "unknown", "Codex's composer footer is not recognized"
-        if not _codex_tui_has_frame(visible, y, tail - y) or not _codex_tui_has_chrome(visible, y, tail - y):
-            return "unknown", "Codex's composer footer is not recognized"
         return "draft", "Codex's composer contains text"
     if not isinstance(expected_draft, str) or not expected_draft:
         if expected_draft == "":
@@ -794,28 +814,16 @@ def codex_composer_state(capture, cursor=None, expected_draft=None):
     if "\t" in expected_draft or expected_draft.endswith("\n") or "\n\n" in expected_draft or "\r" in expected_draft:
         return "unknown", "the draft layout is ambiguous"
 
-    expected_lines = expected_draft.split("\n")
-    if len(expected_lines) > 1 and any(not line for line in expected_lines):
+    if expected_draft.startswith("\n"):
         return "unknown", "blank lines cannot be verified safely"
-    if not _codex_tui_has_chrome(visible, y, len(expected_lines)):
-        return "unknown", "Codex's composer footer is not recognized"
-    actual_lines = [content]
-    for offset in range(1, len(expected_lines)):
-        index = y + offset
-        if index >= len(raw_lines):
-            return "unknown", "the full draft is not visible"
-        row = _codex_tui_plain(raw_lines[index])
-        if not row.startswith("  "):
-            return "unknown", "the multiline composer layout is not recognized"
-        actual_lines.append(row[2:])
-
-    if any(not _codex_tui_visible_line_matches(actual, expected)
-           for actual, expected in zip(actual_lines, expected_lines)):
+    # A soft wrap is inferred only when both rules agree on the frame width.
+    width = len(visible[tail].rstrip(" "))
+    if width != len(visible[y - 1].rstrip(" ")):
+        width = None
+    end_x = _codex_tui_draft_end(actual_lines, expected_draft, prompt_x, width)
+    if end_x is None:
         return "draft", "the visible draft does not match the expected text"
-    last = expected_lines[-1]
-    last_indent = indent + "\u203a" + gap if len(expected_lines) == 1 else "  "
-    end_x = _codex_tui_cell_width(last_indent + last)
-    if cursor is None or not _codex_tui_cursor_matches(cursor, end_x, y + len(expected_lines) - 1):
+    if cursor != (end_x, tail - 1):
         return "unknown", "the cursor does not confirm the end of the expected draft"
     return "matching_draft", "the visible draft matches the expected text"
 
@@ -824,9 +832,10 @@ CODEX_PANE_FORMAT = "#{pane_in_mode}|#{pane_dead}|#{cursor_flag}|#{cursor_x}|#{c
 def codex_pane_flags(pane):
     rc, text = run(pane["cmd"] + ["display-message", "-p", "-t", pane["id"], CODEX_PANE_FORMAT])
     fields = text.strip().split("|")
-    if rc or len(fields) != 6 or any(not x.isdigit() for x in fields):
+    # tmux before 3.5 has no bracket_paste_flag and prints nothing for it: keep "" as "not known".
+    if rc or len(fields) != 6 or any(not x.isdigit() for x in fields[:5]) or (fields[5] and not fields[5].isdigit()):
         return None
-    return tuple(map(int, fields))
+    return tuple(int(x) if x else "" for x in fields)
 
 def codex_pane_state(pane, expected_draft=None):
     flags = codex_pane_flags(pane)
@@ -841,7 +850,7 @@ def codex_pane_state(pane, expected_draft=None):
     if rc or flags != codex_pane_flags(pane):
         return "unknown", "could not read a stable Codex pane; try again", None
     state, why = codex_composer_state(screen, (x, y) if visible else None, expected_draft)
-    if state in ("ready", "matching_draft") and not bracketed:
+    if state in ("ready", "matching_draft") and bracketed == 0:
         return "unknown", "Codex's pane does not accept bracketed paste", None
     return state, why, flags
 
@@ -869,6 +878,9 @@ def codex_message(req, r, pane):
     def result(ok, note):
         return {"ok": ok, "note": note, "session": r, "sent": ok}
 
+    def not_submitted(reason):
+        return result(False, "typed but not submitted: " + reason + "; the text is still in the input box. Check its terminal")
+
     name = "stackwatch-" + os.urandom(12).hex()
     cmd, target = pane["cmd"], pane["id"]
     try:
@@ -879,6 +891,8 @@ def codex_message(req, r, pane):
         state, why, flags = codex_pane_state(pane)
         if state != "ready":
             return result(False, why)
+        if flags[5] == "" and "\n" in req["text"]:
+            return result(False, "this server's tmux can't confirm multi-line pastes: send the message as one line")
         if not codex_guarded_tmux(pane, flags, "paste-buffer -dpr -b %s -t %s" % (name, target)):
             return result(False, "the Codex pane changed before pasting; review it again")
     except (OSError, subprocess.TimeoutExpired):
@@ -891,12 +905,12 @@ def codex_message(req, r, pane):
     current = next((x for x in rows if same_session(x, req)), None)
     fresh = targets.get(r["pid"])
     if not current or not fresh or any(fresh.get(k) != pane.get(k) for k in ("id", "cmd")) or current["status"] != "idle":
-        return result(False, "typed but not submitted: the Codex session changed; check its terminal")
+        return not_submitted("the Codex session changed")
     state, _, flags = codex_pane_state(pane, req["text"])
     if state != "matching_draft":
-        return result(False, "typed but not submitted: could not verify the exact Codex draft; check its terminal")
+        return not_submitted("could not verify the exact Codex draft")
     if not codex_guarded_tmux(pane, flags, "send-keys -t %s Enter" % target):
-        return result(False, "typed but not submitted: the Codex pane changed; check its terminal")
+        return not_submitted("the Codex pane changed")
     return result(True, "")
 
 def codex_guarded_tmux(pane, flags, command):

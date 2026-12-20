@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.2 (2026-12-20)
+- Recognize Codex composers with status rows and verify drafts that wrap across terminal rows. When Stackwatch cannot verify a paste, it leaves the text in the input box without submitting it.
+
+## 0.10.1 (2026-12-20)
+- Message Codex sessions on servers with tmux older than 3.5 (single-line messages only there).
+
 ## 0.10.0 (2026-12-20)
 - Start Claude Code, Codex CLI or a login shell in detached tmux from one dashboard dialog or with `stackwatch start SERVER DIR --tool …`. The last probe shows which tools are available.
 - Show Claude Code and Codex together in **AI sessions**, including the working directory, tmux pane, run time and last activity when available. `codex exec` runs show as tasks without controls. Older agent reports and the `claude_sessions` JSON field still work.
