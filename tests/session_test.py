@@ -11,6 +11,13 @@ SW = os.path.join(os.path.dirname(HERE), "stackwatch")
 if not shutil.which("tmux"):
     raise SystemExit("FAIL: tmux is required for the private session test")
 tmp = os.path.realpath(tempfile.mkdtemp(prefix="sws-", dir="/tmp"))  # short: socket paths are limited to ~100 characters
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.bind(os.path.join(tmp, "can-bind"))
+except PermissionError:
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("SKIP: sandbox disallows binding the private tmux fixture socket")
+    raise SystemExit(0)
 home, got, reg = os.path.join(tmp, "h"), os.path.join(tmp, "got"), os.path.join(tmp, "h", ".claude", "sessions")
 os.makedirs(reg)
 os.makedirs(os.path.join(home, ".config", "stackwatch"))
@@ -46,7 +53,7 @@ for line in p.stdout.splitlines():
     if len(f) == 2:
         PANES[f[0]] = f[1].replace("/dev/", "", 1)
 BY_ID = {"sess-one": "work", "sess-two": "draft"}
-print("99999999 1 ? Ss 00:10 tmux: server")
+print("99999999 1 ? Ss 00:10 tmux tmux -S " + SOCK)
 for filename in os.listdir(REG):
     try:
         d = json.load(open(os.path.join(REG, filename)))
@@ -151,7 +158,8 @@ try:
           "folder, tmux session and state")
     check(0 <= one["secs"] < 60 and 590 <= time.time() - one["last"] <= 700, "run time from the process, last activity from Claude")
     code, out = sw("status")
-    check("Claude Code sessions" in out and "waiting for input" in out and "tmux work:0.0" in out, "shown in the terminal view")
+    check("AI sessions" in out and "Claude Code" in out and "waiting for input" in out and "tmux work:0.0" in out,
+          "shown in the terminal view")
 
     print("sending from the terminal")
     code, out = sw("send", "box", "work", "hello", "--dry-run")

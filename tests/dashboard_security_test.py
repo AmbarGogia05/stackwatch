@@ -199,9 +199,9 @@ try:
     page = sw.DASHBOARD
     check('class="remote"' in page and 'class="start"' in page, "session and server-card controls are present")
     check('action:"remote"' in page and 'action:"start"' in page and 'remote:"Turn on remote control"' in page and 'await post({token:m.token})' in page,
-          "remote control and Start Claude use the review/confirm flow")
+          "remote control and Start use the review/confirm flow")
     check('host==="127.0.0.1"||host==="localhost"' in page and "&&!canControl)continue" in page,
-          "local dashboard exposes Start Claude even on an idle server card")
+          "local dashboard exposes Start even on an idle server card")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

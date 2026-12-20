@@ -24,17 +24,19 @@ if not CHROME:
 sw = SourceFileLoader("sw_layout", str(ROOT / "stackwatch")).load_module()
 snap = sw.demo_snapshot()
 snap["demo"] = False
+gpu = snap["clusters"]["gpu-node"]
 snap["clusters"]["hub"] = {"ok": True, "scheduler": "none", "user": "dashboard-operator",
                            "host": "extremely-long-hub-hostname-that-must-wrap-inside-its-card",
-                           "hostinfo": {}, "claude_sessions": snap["clusters"]["gpu-node"]["claude_sessions"]}
+                           "hostinfo": {}, "claude_sessions": gpu["claude_sessions"], "ai_sessions": gpu["ai_sessions"],
+                           "tools": gpu["tools"], "start_ready": gpu["start_ready"]}
 script = r"""
 const fixture = SNAPSHOT;
 window.fetch = async (url, options={}) => {
   if (url.startsWith("api/status")) return new Response(JSON.stringify(fixture));
   const q = JSON.parse(options.body);
-  const session=fixture.clusters.hub.claude_sessions[1];
+  const session=fixture.clusters.hub.ai_sessions.find(x=>x.pid===q.pid);
   return new Response(JSON.stringify({ok:true,token:"mock-review",session,cluster:"hub",
-    preview:q.action=="remote"?"/remote-control":q.action=="start"?"Start Claude in "+q.dir:q.text}));
+    preview:q.action=="remote"?"/remote-control":q.action=="start"?"Start Codex in "+q.dir:q.text}));
 };
 render(fixture);
 (async()=>{
@@ -59,19 +61,22 @@ render(fixture);
     measure("dashboard");
     for(const row of document.querySelectorAll(".sess")){
       const actions=row.querySelector(".sessactions"), info=row.querySelector(".sessinfo"), why=row.querySelector(".sesswhy");
-      assert(actions.getBoundingClientRect().top>=info.getBoundingClientRect().bottom,"buttons are not below session details");
+      if(row.dataset.tool==="codex")assert(!row.querySelector(".remote"),"Codex has remote control");
+      if(row.textContent.includes("running a task"))assert(!actions,"task has buttons");
+      else assert(actions.getBoundingClientRect().top>=info.getBoundingClientRect().bottom,"buttons are not below session details");
       if(why)assert(why.getBoundingClientRect().top>=actions.getBoundingClientRect().bottom &&
                     why.offsetWidth>0 && why.textContent.length>0,"disabled reason is not visible below the buttons");
     }
     for(const item of document.querySelectorAll(".sessdetail, .card h2"))
       assert(item.scrollWidth<=item.clientWidth,"session text or card header overflows");
-    for(const [selector,label] of [[".msg","Send"],[".remote","Turn on remote control"],[".start","Start Claude"]]){
-      document.querySelector("button"+selector+":enabled").click();
+    for(const [selector,label] of [["[data-tool=codex] button.msg","Send"],["button.remote","Turn on remote control"],["button.start","Start Codex"]]){
+      document.querySelector(selector+":enabled").click();
       assert($("#msg").style.display=="flex","dialog did not open: "+selector);
-      if(selector!=".remote"){
+      if(selector!="button.remote"){
         measure(label+" input");
         $("#msgt").value="Review this.";
         $("#msgdir").value="/"+ "very-long-absolute-path".repeat(15);
+        $("#msgtool").value="codex";
         await msgNext();
       }
       for(let i=0;MSG.step=="check"&&i<20;i++)await new Promise(r=>setTimeout(r,10));

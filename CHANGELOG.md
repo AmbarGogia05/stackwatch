@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0 (2026-12-20)
+- Start Claude Code, Codex CLI or a login shell in detached tmux from one dashboard dialog or with `stackwatch start SERVER DIR --tool …`. The last probe shows which tools are available.
+- Show Claude Code and Codex together in **AI sessions**, including the working directory, tmux pane, run time and last activity when available. `codex exec` runs show as tasks without controls. Older agent reports and the `claude_sessions` JSON field still work.
+- Message Codex through the same review and confirmation flow. Stackwatch checks the live composer on the server and leaves approval prompts, drafts and unrecognized screens for you to handle in the terminal. Remote Control stays with Claude Code.
+
 ## 0.9.0 (2026-12-20)
 - Reproduce the Azure/Tailscale hub with `hub.ini`, optional Codex deployments, and the end-to-end guide in `SETUP.md`. Existing runtime configs still work.
 - Install a split VPN, enroll servers with verified SSH host keys, or opt into key-only public SSH and a laptop tunnel. Generate `CLAUDE.md`, check the deployment, and print a removal checklist.

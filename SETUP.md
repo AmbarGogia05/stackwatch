@@ -54,7 +54,7 @@ tailscale ssh "swadmin@$HUB"
 
 Expect JSON with a `hub` cluster, then an Ubuntu shell. Commands marked “on the hub” below go in that shell. Commands beginning `./stackwatch hub` go in the laptop checkout; they use `~/.config/stackwatch/hub.ini` by default (or `--settings FILE`).
 
-## 4. Sign in to Claude and connect servers
+## 4. Set up Claude Code and Codex, and connect servers
 
 On the hub:
 
@@ -62,9 +62,13 @@ On the hub:
 ~/.local/bin/claude
 ```
 
-Follow Claude Code's sign-in prompts. Open the link in your laptop's browser; complete any authorization and return to the terminal. A fresh Claude session asks you to **trust the folder** before it will accept commands. Trust only directories you own and inspect. Exit the initial session after signing in. In the dashboard, try **Start Claude** on the hub card with a directory that exists on the VM, such as `/home/swadmin`. Review the target and confirm. Use `tmux ls` on the hub to see the detached session. Restarting the Stackwatch service leaves detached sessions running; a **server reboot ends Claude sessions**, including tmux sessions.
+Follow Claude Code's sign-in prompts. Open the link in your laptop's browser; complete any authorization and return to the terminal. A fresh Claude session asks you to **trust the folder** before it will accept commands. Trust only directories you own and inspect. Exit the initial session after signing in.
 
-For an idle, trusted session, choose **Remote control** in the dashboard and confirm the reviewed `/remote-control` action. The first time, Claude Code asks for **one-time Remote Control consent in the Claude terminal**. Attach to that tmux session on the hub and handle Claude's prompt yourself. Claude then shows its connection URL. Open it in a supported Claude browser or mobile app signed in to the same Claude account. Treat the connection link as private.
+In the dashboard, use **Start…** on the hub card. Choose Claude Code, Codex or a login shell, enter an existing absolute directory on the server, then review and confirm. The dashboard enables tools found by the last probe. If you install one, refresh the dashboard. From the CLI, use `stackwatch start SERVER DIR --tool codex` or choose `claude` (the default) or `shell`. Stackwatch runs interactive `codex` with the server's normal approvals and sandbox settings. Check `tmux ls` and attach to handle sign-in or trust prompts. Restarting the Stackwatch service leaves detached sessions running; a server reboot ends them.
+
+**AI sessions** and `stackwatch sessions` show Claude Code and Codex side by side. Use **Message** or `stackwatch send` for an interactive session in tmux. For Codex, the composer must be visible and empty. Handle approvals, pickers, drafts and unrecognized screens in the terminal. Stackwatch checks the pasted draft before pressing Enter. If the text wraps, is collapsed or cannot be verified, review it in the terminal. Screen text stays on the server, and Stackwatch only uses the modification time of any Codex rollout it can match to the process. `codex exec` runs are shown as tasks without message controls. Reports from older agents still show their Claude Code sessions; update the agent to see Codex.
+
+For an idle, trusted Claude Code session, choose **Remote control** in the dashboard and confirm the reviewed `/remote-control` action. The first time, Claude Code asks for **one-time Remote Control consent in the Claude terminal**. Attach to that tmux session on the hub and handle Claude's prompt yourself. Claude then shows its connection URL. Open it in a supported Claude browser or mobile app signed in to the same Claude account. Treat the connection link as private.
 
 If you configured Codex, check the deployment name in your settings. On the hub, this optional smoke test makes a **billable Azure model request** and should reply `OK`:
 
@@ -140,7 +144,7 @@ The hub holds an SSH key to your configured servers, with the permissions of the
 - **Setup stopped:** check `az account show`, VM region/quota, role assignment permissions, and Azure Portal → VM → **Run command**; on the VM use `cloud-init status --long` and `sudo journalctl -u cloud-final`. Check that the device appeared in the right tailnet under the exact configured name (a duplicate can get a suffix). Check MagicDNS/HTTPS, the SSH grant and browser approval. On the hub, `sudo tailscale serve status` should show 8443 for dashboard and 443 for ingest.
 - **Azure Cost Management 429:** rate limits can occur even on a working setup. Stackwatch keeps the last good data and follows the retry time. Wait until the shown time; repeated refreshes do not clear the upstream limit. For new roles allow time to propagate. For Codex `401` or `403`, check the account scope, managed identity and role propagation; for `404`, check the endpoint and actual deployment name.
 - **SSH or VPN server not enabled:** from the laptop check `ssh -G YOUR_ALIAS` for `hostname`, `port`, and host key files, then test login after verifying the host fingerprint. From the hub check `ip route get YOUR_SERVER_IPV4`, `sudo systemctl status stackwatch-openvpn`, and `sudo journalctl -u stackwatch-openvpn`. Do not keep retrying incorrect credentials. A changed host key needs independent verification before updating the laptop's known host file and rerunning enrollment.
-- **Claude not starting:** check `tmux ls` and attach to the session for the folder trust or sign-in prompt. Check that the dashboard sees the exact configured Tailscale login and that you are using its HTTPS address; tagged devices do not carry a Tailscale user login. Run `sudo journalctl -u stackwatch -n 50` on the hub for service errors.
+- **A tool isn't starting:** check the availability and reason in **Start…**. Check `tmux ls` and attach to a Claude Code or Codex session for any folder trust or sign-in prompt. Check that the dashboard sees the exact configured Tailscale login and that you are using its HTTPS address; tagged devices do not carry a Tailscale user login. Run `sudo journalctl -u stackwatch -n 50` on the hub for service errors.
 - **Remove one reporting agent:** run `./stackwatch hub remove reporting-box`; stop the agent's systemd user unit, cron job or background process on that machine.
 - **Remove the whole setup:** `./stackwatch hub destroy` prints the steps and deletes nothing. Follow the checklist: stop the laptop unit, remove marked keys on every server, revoke the identity's cross-scope roles, back up any data, review the dedicated Azure resource group and confirm deletion in the portal, and remove the device in Tailscale. Check Azure Portal for orphaned disks or IPs and retain the OpenAI account if it is used elsewhere.
 

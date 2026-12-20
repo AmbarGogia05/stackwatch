@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""stackwatch: one place to watch your HPC jobs, Claude limits and Azure AI usage.
+"""stackwatch: one place to watch HPC jobs, AI sessions, Claude limits and Azure AI usage.
 
 Runs with python3 (3.9+), on your Mac or on an Azure hub. It monitors clusters
-over your own SSH config and can control Claude Code sessions after you confirm.
+over your own SSH config and can message Claude Code and Codex sessions after you confirm.
 
   stackwatch                 status once, in the terminal
   stackwatch watch           live terminal view + macOS notifications
@@ -14,9 +14,9 @@ over your own SSH config and can control Claude Code sessions after you confirm.
   stackwatch claude-hook     Claude Code statusLine hook that records official limits
   stackwatch hooks           print the Claude Code settings that turn on session alerts
   stackwatch hooks --install put claude-hook in Claude Code's statusLine (keeps yours) for the official %
-  stackwatch sessions [C]    Claude Code sessions on your servers: folder, tmux, uptime, waiting or not
+  stackwatch sessions [C]   AI sessions on your servers: folder, tmux, uptime, waiting or not
   stackwatch send C S "MSG"  type a message into one (tmux), after you confirm; --dry-run only checks
-  stackwatch start C DIR    start Claude in detached tmux after you confirm
+  stackwatch start C DIR    start Claude, Codex or a shell in detached tmux after you confirm
   stackwatch remote C S     send Claude's /remote-control command after you confirm
   stackwatch logs C JOB      tail a job's output (-f to follow)
   stackwatch agent           push this machine's view to your always-on hub
@@ -58,7 +58,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("STACKWATCH_CONFIG", os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "stackwatch", "config.ini"))
@@ -154,12 +154,12 @@ if __name__ == "__main__":
 '''
 
 # ---------------------------------------------------------------------------
-# Claude Code session finder and messenger. Runs on each server through `python3 -` (3.6+, stdlib only).
-# Finding is read-only: Claude's own ~/.claude/sessions/*.json, ps, and `tmux list-panes`.
+# AI session finder and messenger. Runs on each server through `python3 -` (3.6+, stdlib only).
+# Finding is read-only. Codex pane captures and rollout paths stay on this machine.
 # Only a request with action "send" types anything, and only after the same checks pass again.
 # ---------------------------------------------------------------------------
 CLAUDE_SESSIONS = r'''
-import base64, glob, json, os, re, shlex, shutil, socket, subprocess, sys, time
+import base64, glob, json, os, pwd, re, shlex, shutil, socket, subprocess, sys, time, unicodedata
 
 ANSI = re.compile(r"\x1b\[[0-9;:]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 DIM = re.compile(r"\x1b\[(?:[0-9;:]*;)?2m.*?(?=\x1b\[(?:0|22)?(?:;[0-9;]*)?m|$)")
@@ -180,12 +180,229 @@ def etime_secs(s):
 
 def processes():
     out = {}
-    for line in run(["ps", "-u", str(os.getuid()), "-o", "pid=,ppid=,tty=,stat=,etime=,comm="])[1].splitlines():
-        f = line.split(None, 5)
-        if len(f) == 6 and f[0].isdigit():
+    for line in run(["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,ppid=,tty=,stat=,etime=,comm=,args="])[1].splitlines():
+        f = line.split(None, 6)
+        if len(f) in (6, 7) and f[0].isdigit():
             out[int(f[0])] = {"ppid": int(f[1]), "tty": "" if f[2].startswith("?") else f[2], "stat": f[3],
-                              "secs": etime_secs(f[4]), "comm": os.path.basename(f[5].strip())}
+                              "secs": etime_secs(f[4]), "comm": os.path.basename(f[5].strip()),
+                              "args": f[6] if len(f) == 7 else ""}
     return out
+
+def codex_processes():
+    """Compatibility wrapper; argv now comes from the shared process snapshot."""
+    return processes()
+
+def node_codex_wrapper(p):
+    args = p.get("args", "").split()
+    if not args or os.path.basename(args[0]).lower() not in ("node", "nodejs") or len(args) < 2:
+        return False
+    script = args[1].replace("\\", "/").lower()
+    return (os.path.basename(script) in ("codex", "codex.js", "codex.mjs") or
+            "/@openai/codex/" in script or "/openai-codex/" in script)
+
+def codex_binary_name(name):
+    name = os.path.basename(name or "").lower()
+    return bool(re.fullmatch(r"codex(?:\.exe|[-_]v?\d+(?:\.\d+)*|"
+                             r"-(?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))?", name))
+
+def codex_program(p):
+    """Whether argv names Codex itself (including the Node CLI wrapper)."""
+    args = p.get("args", "").split()
+    if not args:
+        return False
+    return codex_binary_name(args[0]) or codex_binary_name(p.get("comm", "")) or node_codex_wrapper(p)
+
+def codex_command(args, i):
+    """Find a subcommand after global flags and their values; prompts stay TUI input."""
+    values = {"-C", "--cd", "-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval",
+              "-p", "--profile", "-c", "--config", "--image", "-i", "--add-dir", "--local-provider",
+              "--enable", "--disable"}
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            return ""
+        if token in values:
+            i += 2
+            continue
+        if token.startswith("--") and "=" in token:
+            i += 1
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        return token
+    return ""
+
+def codex_process(p):
+    """Return interactive/exec for Codex, or None for helpers and non-TUI tools."""
+    if not codex_program(p):
+        return None
+    args = p.get("args", "").split()
+    i = 2 if node_codex_wrapper(p) else 1
+    script = args[1].lower() if node_codex_wrapper(p) else ""
+    if "mcp" in script or "app-server" in script:
+        return None
+    command = codex_command(args, i)
+    if command in ("app-server", "mcp", "mcp-server"):
+        return None
+    if command in ("exec", "e"):
+        return "exec"
+    utilities = {"login", "logout", "completion", "debug", "apply", "cloud", "features", "upgrade",
+                 "sandbox", "version", "help"}
+    if command in utilities:
+        return None
+    return "interactive" if p.get("tty") else None
+
+def process_start(pid):
+    value = start_ticks(pid)
+    if value:
+        return value
+    try:
+        p = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=4)
+        return p.stdout.decode("utf-8", "replace").strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+def process_cwd(pid):
+    try:
+        return os.readlink("/proc/%d/cwd" % pid)
+    except OSError:
+        pass
+    # macOS has no /proc/<pid>/cwd. Ask lsof for only the cwd descriptor.
+    rc, out = run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"])
+    if rc == 0:
+        for line in out.splitlines():
+            if line.startswith("n/"):
+                return line[1:]
+    return ""
+
+def open_rollout(pid, base):
+    """Return (path, mtime) for an open Codex rollout, without reading its contents."""
+    paths = []
+    fdroot = "/proc/%d/fd" % pid
+    try:
+        for fd in os.listdir(fdroot):
+            try:
+                paths.append(os.readlink(os.path.join(fdroot, fd)))
+            except OSError:
+                pass
+    except OSError:
+        # macOS does not expose proc fd links; lsof reports open names.
+        rc, out = run(["lsof", "-a", "-p", str(pid), "-Fn"])
+        if rc == 0:
+            paths.extend(line[1:] for line in out.splitlines() if line.startswith("n/"))
+    root_lexical = os.path.abspath(base)
+    try:
+        root = os.path.realpath(root_lexical)
+    except Exception:
+        return "", 0
+    best_path, best_mtime = "", 0
+    for path in paths:
+        if path.endswith(" (deleted)"):
+            continue
+        try:
+            lexical = os.path.abspath(path)
+            if (os.path.commonpath([root_lexical, lexical]) != root_lexical and
+                    os.path.commonpath([root, lexical]) != root):
+                continue
+            resolved = os.path.realpath(path)
+            if os.path.commonpath([root, resolved]) != root:
+                continue
+            name = os.path.basename(resolved)
+            if not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                continue
+            stamp = int(os.path.getmtime(resolved))
+            if stamp > best_mtime:
+                best_path, best_mtime = resolved, stamp
+        except (OSError, ValueError):
+            continue
+    return best_path, best_mtime
+
+def resume_session_id(p):
+    args = p.get("args", "").split()
+    i = 2 if node_codex_wrapper(p) else 1
+    if codex_command(args, i) != "resume":
+        return ""
+    try:
+        j = args.index("resume", i) + 1
+        candidate = args[j]
+    except (ValueError, IndexError):
+        return ""
+    return candidate if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", candidate) else ""
+
+def matching_rollout(base, session_id):
+    """Stat only a rollout whose basename ends in the exact resumed UUID."""
+    if not session_id:
+        return "", 0
+    root_lexical = os.path.abspath(base)
+    try:
+        root = os.path.realpath(root_lexical)
+    except Exception:
+        return "", 0
+    pattern = os.path.join(glob.escape(root_lexical), "[0-9][0-9][0-9][0-9]", "[0-9][0-9]", "[0-9][0-9]",
+                           "rollout-*-%s.jsonl" % session_id)
+    best_path, best_mtime = "", 0
+    for path in glob.glob(pattern):
+        try:
+            lexical = os.path.abspath(path)
+            if (os.path.commonpath([root_lexical, lexical]) != root_lexical and
+                    os.path.commonpath([root, lexical]) != root):
+                continue
+            if not os.path.basename(lexical).endswith("-" + session_id + ".jsonl"):
+                continue
+            resolved = os.path.realpath(path)
+            if os.path.commonpath([root, resolved]) != root:
+                continue
+            stamp = int(os.path.getmtime(resolved))
+            if stamp > best_mtime:
+                best_path, best_mtime = resolved, stamp
+        except (OSError, ValueError):
+            continue
+    return best_path, best_mtime
+
+def codex_sessions(procs=None):
+    """Discover Codex CLI TTYs and open rollout metadata; never parse rollout contents."""
+    codex_home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    base = os.path.join(os.path.expanduser(codex_home), "sessions")
+    procs = procs if procs is not None else codex_processes()
+    programs = set(pid for pid, p in procs.items() if codex_program(p))
+    wrappers = set(pid for pid, p in procs.items() if node_codex_wrapper(p))
+    native = set(pid for pid, p in procs.items() if codex_binary_name(p.get("args", "").split()[0] if p.get("args", "").split() else ""))
+
+    def ancestors(pid):
+        found, seen, up = [], set(), procs[pid]["ppid"]
+        while up in procs and up not in seen:
+            seen.add(up)
+            found.append(up)
+            up = procs[up]["ppid"]
+        return found
+
+    # npm based launches can keep a Node wrapper beside the actual Rust CLI.
+    # Prefer the native child because it owns the rollout file descriptor.
+    native_children = set()
+    for pid in native:
+        native_children.update(up for up in ancestors(pid) if up in wrappers)
+    rows = []
+    for pid, p in procs.items():
+        kind = codex_process(p)
+        if not kind or pid in native_children:
+            continue
+        # Native child of the Node CLI wrapper is the session; other Codex
+        # descendants are helpers and should not create duplicate rows.
+        if any(up in programs and up not in wrappers for up in ancestors(pid)):
+            continue
+        cwd = process_cwd(pid)
+        rollout, last = open_rollout(pid, base)
+        sid = resume_session_id(p)
+        if not rollout and sid:
+            rollout, last = matching_rollout(base, sid)
+        rows.append({"tool": "codex", "pid": pid, "start": process_start(pid), "session_id": sid,
+                     "name": "", "cwd": cwd, "kind": kind, "last": last, "status_ts": last,
+                     "away": False, "status": "busy" if kind == "exec" else "", "waiting_for": "",
+                     "secs": p["secs"], "control": kind != "exec",
+                     "why": "Codex exec is a non-interactive task; controls are unavailable" if kind == "exec" else ""})
+    return rows
 
 def start_ticks(pid):
     try:
@@ -219,6 +436,27 @@ def tmux_exe(server_pid):
 def default_tmux_socket():
     root = os.environ.get("TMUX_TMPDIR") or "/tmp"
     return os.path.join(root, "tmux-%d" % os.getuid(), "default")
+
+def tmux_server_sockets(pid, p):
+    """Find sockets belonging to an already-listed tmux server process."""
+    args = p.get("args", "").split()
+    sockets = []
+    root = os.environ.get("TMUX_TMPDIR") or "/tmp"
+    for i, token in enumerate(args):
+        if token == "-S" and i + 1 < len(args):
+            sockets.append(args[i + 1])
+        elif token.startswith("-S") and len(token) > 2:
+            sockets.append(token[2:])
+        elif token == "-L" and i + 1 < len(args):
+            sockets.append(os.path.join(root, "tmux-%d" % os.getuid(), args[i + 1]))
+        elif token.startswith("-L") and len(token) > 2:
+            sockets.append(os.path.join(root, "tmux-%d" % os.getuid(), token[2:]))
+    sockets = [s for s in sockets if os.path.exists(s)]
+    if not sockets:
+        rc, out = run(["lsof", "-a", "-p", str(pid), "-U", "-Fn"])
+        if rc == 0:
+            sockets.extend(line[1:] for line in out.splitlines() if line.startswith("n/") and os.path.exists(line[1:]))
+    return sockets
 
 def tmux_socket_in_use(sock):
     try:
@@ -256,16 +494,17 @@ def start_tmux():
     return shutil.which("tmux") or "tmux", sock
 
 def panes(procs, pids):
-    """tty -> pane, over every tmux server your Claude sessions run in."""
+    """tty -> pane, over only tmux servers associated with listed processes."""
     servers = {}
     for pid in pids:
         f = tmux_env(pid).rsplit(",", 2)
         if len(f) == 3 and f[1].isdigit():
             servers.setdefault(f[0], tmux_exe(f[1]))
-    sock = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", "tmux-%d" % os.getuid(), "default")
-    if os.path.exists(sock) and sock not in servers:
-        own = [p for p in procs if procs[p]["comm"].startswith("tmux: server")]
-        servers[sock] = tmux_exe(own[0]) if len(own) == 1 else "tmux"
+    for pid, p in procs.items():
+        args = p.get("args", "").split()
+        if p["comm"].lower().startswith("tmux") or (args and os.path.basename(args[0]).lower() == "tmux"):
+            for sock in tmux_server_sockets(pid, p):
+                servers.setdefault(sock, tmux_exe(pid))
     out = {}
     for sock, exe in servers.items():
         fmt = "#{pane_tty}|#{pane_id}|#{window_index}.#{pane_index}|#{pane_in_mode}|#{session_attached}|#{session_name}"
@@ -308,7 +547,7 @@ def scan():
             except OSError:
                 pass
         rows[(away, pid)] = {
-            "pid": pid, "start": str(d.get("procStart") or ""), "session_id": sid, "name": str(d.get("name") or "")[:80],
+            "tool": "claude", "pid": pid, "start": str(d.get("procStart") or ""), "session_id": sid, "name": str(d.get("name") or "")[:80],
             "cwd": cwd, "kind": str(d.get("kind") or ""), "last": last, "status_ts": status_ts, "away": away,
             "status": "waiting" if st.startswith("wait") else st if st in ("busy", "idle") else "",
             "waiting_for": str(d.get("waitingFor") or "")[:120],
@@ -326,8 +565,10 @@ def scan():
             cwd = os.readlink("/proc/%d/cwd" % pid)
         except OSError:
             cwd = ""
-        rows[(False, pid)] = {"pid": pid, "start": start_ticks(pid) or "", "session_id": "", "name": "", "cwd": cwd, "kind": "",
+        rows[(False, pid)] = {"tool": "claude", "pid": pid, "start": start_ticks(pid) or "", "session_id": "", "name": "", "cwd": cwd, "kind": "",
                               "last": 0, "status_ts": 0, "away": False, "status": "", "waiting_for": "", "secs": p["secs"]}
+    for codex in codex_sessions(procs):
+        rows[(False, codex["pid"])] = codex
     here = [r for r in rows.values() if not r["away"]]
     pane_by_tty = panes(procs, [r["pid"] for r in here]) if here else {}
     targets = {}
@@ -336,13 +577,28 @@ def scan():
         if r["away"]:
             r["why"] = "runs on another node of this cluster"
             continue
-        p = procs[r["pid"]]
-        pane = pane_by_tty.get(p["tty"]) if p["tty"] else None
+        p = procs.get(r["pid"], {})
+        pane = pane_by_tty.get(p.get("tty"))
         if not pane:
-            r["why"] = "not in a tmux pane"
+            r["why"] = ("Codex exec is running a task; messaging is unavailable"
+                        if r.get("tool") == "codex" and r["kind"] == "exec" else "not in a tmux pane")
             continue
         r["tmux"] = {"session": pane["name"], "where": pane["where"], "pane": pane["id"], "attached": pane["attached"]}
         targets[r["pid"]] = pane
+        if r.get("tool") == "codex":
+            if r["kind"] == "exec":
+                r["why"] = "Codex exec is running a task; messaging is unavailable"
+            elif not r["start"]:
+                r["why"] = "could not verify when the Codex process started"
+            elif "+" not in p["stat"] or p["stat"].startswith(("T", "t", "Z")):
+                r["why"] = "Codex is suspended or does not have the foreground terminal"
+            elif pane["mode"]:
+                r["why"] = "the pane is in scroll/copy mode"
+            else:
+                state, r["why"], _ = codex_pane_state(pane)
+                r["status"] = {"ready": "idle", "busy": "busy", "draft": "idle", "approval": "waiting",
+                               "picker": "waiting", "trust": "waiting"}.get(state, "")
+            continue
         if "+" not in p["stat"]:
             r["why"] = "suspended: the shell has the pane, not Claude"
         elif pane["mode"]:
@@ -366,13 +622,290 @@ def screen_problem(pane):
     typed = ANSI.sub("", DIM.sub("", box[-1])).replace("\xa0", " ").strip().lstrip("\u276f").strip()
     return "there is an unsent draft, or an open menu, in the session: deal with it there first" if typed else ""
 
+
+CODEX_TUI_CSI = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])")
+CODEX_TUI_PROMPT = re.compile(r"^([ \t]*)\u203a([ \t]?)(.*)$")
+CODEX_TUI_PLACEHOLDER = "Ask Codex to do anything"
+
+
+def _codex_tui_plain(line):
+    return ANSI.sub("", line).replace("\xa0", " ")
+
+
+def _codex_tui_dim_text(line, wanted):
+    """True only when each visible character of wanted has SGR dim enabled."""
+    text, dimmed = [], []
+    dim = False
+    pos = 0
+    for match in CODEX_TUI_CSI.finditer(line):
+        chunk = line[pos:match.start()]
+        text.extend(chunk)
+        dimmed.extend([dim] * len(chunk))
+        if match.group(3) != "m":
+            return False
+        params = match.group(1).split(";") if match.group(1) else ["0"]
+        i = 0
+        while i < len(params):
+            item = params[i]
+            if ":" in item:
+                color = item.split(":")
+                if color[0] not in ("38", "48", "58"):
+                    return False
+                if (len(color) == 3 and color[1] == "5" and color[2].isdigit()) or (
+                        len(color) in (5, 6) and color[1] == "2" and
+                        all(not x or x.isdigit() for x in color[2:])):
+                    i += 1
+                    continue
+                return False
+            if not item.isdigit():
+                return False
+            code = int(item)
+            if code in (38, 48, 58):
+                if i + 1 >= len(params) or params[i + 1] not in ("2", "5"):
+                    return False
+                if params[i + 1] == "5":
+                    if i + 2 >= len(params) or not params[i + 2].isdigit():
+                        return False
+                elif i + 4 >= len(params) or not all(params[j].isdigit() for j in range(i + 2, i + 5)):
+                    return False
+                i += 3 if params[i + 1] == "5" else 5
+                continue
+            if code in (0, 22):
+                dim = False
+            elif code == 2:
+                dim = True
+            elif code not in (1, 39, 49):
+                return False
+            i += 1
+        pos = match.end()
+    chunk = line[pos:]
+    text.extend(chunk)
+    dimmed.extend([dim] * len(chunk))
+    plain = "".join(text)
+    start = plain.find(wanted)
+    return start >= 0 and all(dimmed[start:start + len(wanted)])
+
+
+def _codex_tui_cell_width(value):
+    width = 0
+    for char in value:
+        if unicodedata.combining(char) or unicodedata.category(char) in ("Cf", "Mn", "Me"):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def _codex_tui_visible_line_matches(actual, expected):
+    return actual.startswith(expected) and not actual[len(expected):].strip()
+
+
+def _codex_tui_divider(line):
+    line = line.strip()
+    return len(line) >= 8 and all(c == "\u2500" for c in line)
+
+
+def _codex_tui_footer(visible, divider_y):
+    return (divider_y + 1 < len(visible) and
+            visible[divider_y + 1].strip() == "? for shortcuts" and
+            not any(line.strip() for line in visible[divider_y + 2:]))
+
+
+def _codex_tui_has_frame(visible, prompt_y, composer_rows=1):
+    below = prompt_y + composer_rows
+    return (prompt_y > 0 and _codex_tui_divider(visible[prompt_y - 1]) and
+            below < len(visible) and _codex_tui_divider(visible[below]))
+
+
+def _codex_tui_has_chrome(visible, prompt_y, composer_rows=1):
+    below = prompt_y + composer_rows
+    return (_codex_tui_has_frame(visible, prompt_y, composer_rows) and
+            (_codex_tui_footer(visible, below) or
+             not any(line.strip() for line in visible[below + 1:])))
+
+
+def _codex_tui_cursor_matches(cursor, x, y):
+    if cursor is None:
+        return False
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
+        return False
+    return all(isinstance(value, int) and value >= 0 for value in cursor) and tuple(cursor) == (x, y)
+
+
+def codex_composer_state(capture, cursor=None, expected_draft=None):
+    """Classify a Codex TUI capture; only a visible dim placeholder is ready.
+
+    `cursor` is a zero-based (x, y) from tmux. It must agree with the prompt
+    caret for `ready`, or the exact end of the visible
+    draft for `matching_draft`. Exact draft matching supports nonblank,
+    unwrapped lines only; ambiguous multiline layouts fail closed.
+    """
+    if not isinstance(capture, str) or not capture:
+        return "unknown", "couldn't read the Codex pane"
+
+    raw_lines = capture.splitlines()
+    visible = [_codex_tui_plain(line) for line in raw_lines]
+    screen_text = "\n".join(visible).casefold()
+    if re.search(r"do you trust|trust (?:this|the) (?:folder|directory)|trust the files in|untrusted (?:folder|directory)", screen_text):
+        return "trust", "Codex is asking whether to trust this folder"
+    if re.search(r"allow once|allow for this session|would you like to (?:run|apply|allow)|approve (?:this|the)|(?:run|apply) (?:this )?(?:command|patch|change)\?|yes, proceed|yes, just this once|yes, and don't ask again for this command in this session|no, continue without running it|no, and tell codex what to do differently|(?:^|\n)\s*\d+[.)]\s*(?:allow|approve|deny|reject)\b", screen_text):
+        return "approval", "Codex is waiting for approval"
+    if re.search(r"(?:select|choose) (?:a |the )?(?:model|reasoning|provider|environment)|model picker|search (?:models|commands)|select a command", screen_text):
+        return "picker", "Codex has a picker open"
+    if re.search(r"esc(?:ape)? to (?:interrupt|stop)", screen_text):
+        return "busy", "Codex is working; Escape would interrupt it"
+
+    start = max(0, len(raw_lines) - 12)
+    candidates = [(i, _codex_tui_plain(line)) for i, line in enumerate(raw_lines[start:], start)
+                  if CODEX_TUI_PROMPT.match(_codex_tui_plain(line))]
+    if not candidates:
+        return "unknown", "couldn't find Codex's visible composer"
+    y, plain = candidates[-1]
+    match = CODEX_TUI_PROMPT.match(plain)
+    indent, gap, content = match.groups()
+    prompt_x = _codex_tui_cell_width(indent + "\u203a" + gap)
+    if content.strip() == CODEX_TUI_PLACEHOLDER:
+        if not _codex_tui_dim_text(raw_lines[y], CODEX_TUI_PLACEHOLDER):
+            return "unknown", "Codex's placeholder is not visibly dim"
+        if not _codex_tui_has_chrome(visible, y):
+            return "unknown", "Codex's composer footer is not recognized"
+        if expected_draft not in (None, ""):
+            return "unknown", "the expected draft is no longer visible"
+        if not _codex_tui_cursor_matches(cursor, prompt_x, y):
+            return "unknown", "the cursor is outside Codex's empty composer"
+        return "ready", ""
+
+    if expected_draft is None:
+        if not content.strip():
+            return "unknown", "Codex's composer placeholder is not recognized"
+        tail = y + 1
+        while tail < len(visible) and not _codex_tui_divider(visible[tail]):
+            if not visible[tail].startswith("  "):
+                return "unknown", "Codex's composer footer is not recognized"
+            tail += 1
+        if tail >= len(visible) or not _codex_tui_divider(visible[tail]):
+            return "unknown", "Codex's composer footer is not recognized"
+        if not _codex_tui_has_frame(visible, y, tail - y) or not _codex_tui_has_chrome(visible, y, tail - y):
+            return "unknown", "Codex's composer footer is not recognized"
+        return "draft", "Codex's composer contains text"
+    if not isinstance(expected_draft, str) or not expected_draft:
+        if expected_draft == "":
+            return "unknown", "the empty-composer placeholder is not visible"
+        return "unknown", "the expected draft is invalid"
+    if "\t" in expected_draft or expected_draft.endswith("\n") or "\n\n" in expected_draft or "\r" in expected_draft:
+        return "unknown", "the draft layout is ambiguous"
+
+    expected_lines = expected_draft.split("\n")
+    if len(expected_lines) > 1 and any(not line for line in expected_lines):
+        return "unknown", "blank lines cannot be verified safely"
+    if not _codex_tui_has_chrome(visible, y, len(expected_lines)):
+        return "unknown", "Codex's composer footer is not recognized"
+    actual_lines = [content]
+    for offset in range(1, len(expected_lines)):
+        index = y + offset
+        if index >= len(raw_lines):
+            return "unknown", "the full draft is not visible"
+        row = _codex_tui_plain(raw_lines[index])
+        if not row.startswith("  "):
+            return "unknown", "the multiline composer layout is not recognized"
+        actual_lines.append(row[2:])
+
+    if any(not _codex_tui_visible_line_matches(actual, expected)
+           for actual, expected in zip(actual_lines, expected_lines)):
+        return "draft", "the visible draft does not match the expected text"
+    last = expected_lines[-1]
+    last_indent = indent + "\u203a" + gap if len(expected_lines) == 1 else "  "
+    end_x = _codex_tui_cell_width(last_indent + last)
+    if cursor is None or not _codex_tui_cursor_matches(cursor, end_x, y + len(expected_lines) - 1):
+        return "unknown", "the cursor does not confirm the end of the expected draft"
+    return "matching_draft", "the visible draft matches the expected text"
+
+CODEX_PANE_FORMAT = "#{pane_in_mode}|#{pane_dead}|#{cursor_flag}|#{cursor_x}|#{cursor_y}|#{bracket_paste_flag}"
+
+def codex_pane_flags(pane):
+    rc, text = run(pane["cmd"] + ["display-message", "-p", "-t", pane["id"], CODEX_PANE_FORMAT])
+    fields = text.strip().split("|")
+    if rc or len(fields) != 6 or any(not x.isdigit() for x in fields):
+        return None
+    return tuple(map(int, fields))
+
+def codex_pane_state(pane, expected_draft=None):
+    flags = codex_pane_flags(pane)
+    if not flags:
+        return "unknown", "could not inspect the Codex pane", None
+    mode, dead, visible, x, y, bracketed = flags
+    if mode:
+        return "unknown", "the pane is in scroll/copy mode", None
+    if dead:
+        return "unknown", "the pane has ended", None
+    rc, screen = run(pane["cmd"] + ["capture-pane", "-p", "-e", "-t", pane["id"]])
+    if rc or flags != codex_pane_flags(pane):
+        return "unknown", "could not read a stable Codex pane; try again", None
+    state, why = codex_composer_state(screen, (x, y) if visible else None, expected_draft)
+    if state in ("ready", "matching_draft") and not bracketed:
+        return "unknown", "Codex's pane does not accept bracketed paste", None
+    return state, why, flags
+
+def same_session(row, req):
+    tool = row.get("tool", "claude")
+    return (not row["away"] and row["pid"] == req["pid"] and row["start"] == req["start"] and
+            row["session_id"] == req["session_id"] and req.get("tool", tool) == tool)
+
 def find(req):
     rows, targets = scan()
     for r in rows:
-        if not r["away"] and r["pid"] == req["pid"] and r["start"] == req["start"] and r["session_id"] == req["session_id"]:
+        if same_session(r, req):
             pane = targets.get(r["pid"])
+            if r.get("tool") == "codex":
+                if req.get("remote"):
+                    return r, pane, "remote control is only available for Claude Code"
+                if any(not line.strip() for line in req["text"].split("\n")):
+                    return r, pane, "remove blank lines so Stackwatch can verify the Codex draft"
+                return r, pane, r["why"]
             return r, pane, r["why"] or screen_problem(pane)
     return None, None, "that session has ended or restarted"
+
+def codex_message(req, r, pane):
+    """Paste without keys that can submit, then send Enter only for the exact reviewed draft."""
+    def result(ok, note):
+        return {"ok": ok, "note": note, "session": r, "sent": ok}
+
+    name = "stackwatch-" + os.urandom(12).hex()
+    cmd, target = pane["cmd"], pane["id"]
+    try:
+        p = subprocess.run(cmd + ["load-buffer", "-b", name, "-"], input=req["text"].encode("utf-8"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+        if p.returncode:
+            return result(False, "tmux refused the message buffer")
+        state, why, flags = codex_pane_state(pane)
+        if state != "ready":
+            return result(False, why)
+        if not codex_guarded_tmux(pane, flags, "paste-buffer -dpr -b %s -t %s" % (name, target)):
+            return result(False, "the Codex pane changed before pasting; review it again")
+    except (OSError, subprocess.TimeoutExpired):
+        return result(False, "could not paste into Codex; check its terminal before trying again")
+    finally:
+        run(cmd + ["delete-buffer", "-b", name])
+
+    time.sleep(0.5)
+    rows, targets = scan()
+    current = next((x for x in rows if same_session(x, req)), None)
+    fresh = targets.get(r["pid"])
+    if not current or not fresh or any(fresh.get(k) != pane.get(k) for k in ("id", "cmd")) or current["status"] != "idle":
+        return result(False, "typed but not submitted: the Codex session changed; check its terminal")
+    state, _, flags = codex_pane_state(pane, req["text"])
+    if state != "matching_draft":
+        return result(False, "typed but not submitted: could not verify the exact Codex draft; check its terminal")
+    if not codex_guarded_tmux(pane, flags, "send-keys -t %s Enter" % target):
+        return result(False, "typed but not submitted: the Codex pane changed; check its terminal")
+    return result(True, "")
+
+def codex_guarded_tmux(pane, flags, command):
+    # Recheck cursor and modes within tmux immediately before the queued action.
+    fmt = "#{==:%s,%s}" % (CODEX_PANE_FORMAT, "|".join(map(str, flags)))
+    if not re.fullmatch(r"%[0-9]+", pane["id"]):
+        return False
+    rc, out = run(pane["cmd"] + ["if-shell", "-F", "-t", pane["id"], fmt, command + " ; display-message -p STACKWATCH_OK"])
+    return rc == 0 and out.strip() == "STACKWATCH_OK"
 
 def message(req):
     r, pane, why = find(req)
@@ -380,6 +913,8 @@ def message(req):
         return {"ok": not why, "note": why, "session": r, "sent": False}
     if req["pane"] != pane["id"]:
         return {"ok": False, "note": "the session moved to another pane: review it again", "session": r, "sent": False}
+    if r.get("tool") == "codex":
+        return codex_message(req, r, pane)
     keys = pane["cmd"] + ["send-keys", "-t", pane["id"]]
     for i, line in enumerate(req["text"].split("\n")):
         if i:
@@ -398,43 +933,65 @@ def message(req):
     return {"ok": True, "note": "", "session": r2, "sent": True}
 
 def start_request(req, launch=False):
-    """Check a remote Claude launch request, and optionally create its tmux session."""
+    """Check a remote tool launch request, and optionally create its tmux session."""
     name = str(req.get("name") or "")
     cwd = str(req.get("dir") or "")
+    tool = str(req.get("tool") or "claude")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
         return {"ok": False, "note": "tmux name must match [A-Za-z0-9_-]{1,40}"}
+    if tool not in ("claude", "codex", "shell"):
+        return {"ok": False, "note": "tool must be claude, codex or shell"}
     if not cwd or not os.path.isdir(cwd):
         return {"ok": False, "note": "directory does not exist on the server"}
     if not os.access(cwd, os.X_OK):
         return {"ok": False, "note": "directory is not searchable by this user"}
     cwd = os.path.abspath(cwd)
-    missing = [x for x in ("python3", "tmux", "claude") if not shutil.which(x)]
+    try:
+        shell = os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell
+    except KeyError:
+        shell = ""
+    commands = {"claude": shutil.which("claude"), "codex": shutil.which("codex"),
+                "shell": shutil.which(shell) if shell else None}
+    tools = {key: bool(value) for key, value in commands.items()}
+    start_ready = {key: bool(shutil.which(key)) for key in ("python3", "tmux")}
+    command_names = {"claude": "claude", "codex": "codex",
+                     "shell": (os.path.basename(shell) + " -l (login shell)") if shell else "login shell"}
+    response = {"tool": tool, "command": command_names[tool], "tools": tools, "start_ready": start_ready}
+    missing = [x for x, available in start_ready.items() if not available]
     if missing:
-        return {"ok": False, "note": "missing on the server: " + ", ".join(missing)}
-    claude = shutil.which("claude")
+        return dict(response, ok=False, note="missing on the server: " + ", ".join(missing))
+    if not commands[tool]:
+        guidance = {
+            "claude": "Install Claude Code on the server with the official installer (https://claude.ai/install.sh), then retry.",
+            "codex": "Install Codex CLI on the server with the official installer (https://chatgpt.com/codex/install.sh), then retry.",
+            "shell": "The configured login shell is not executable; check the account's SHELL setting on the server.",
+        }
+        return dict(response, ok=False, note=guidance[tool])
     exe, sock = start_tmux()
     listing = subprocess.run([exe, "-u", "-S", sock, "list-sessions", "-F", "#{session_name}"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              timeout=8)
     if listing.returncode == 0 and name in listing.stdout.decode("utf-8", "replace").splitlines():
-        return {"ok": False, "note": "that tmux session name is already in use"}
+        return dict(response, ok=False, note="that tmux session name is already in use")
     if listing.returncode and tmux_socket_in_use(sock):
-        return {"ok": False, "note": "could not inspect the running tmux server"}
+        return dict(response, ok=False, note="could not inspect the running tmux server")
     if not launch:
-        return {"ok": True, "note": "", "name": name, "dir": cwd, "command": "claude"}
+        return dict(response, ok=True, note="", name=name, dir=cwd)
     # tmux expands formats in -c paths (#(...) would execute), so double literal
-    # hashes. Quote the resolved command and PATH for tmux's shell command parser.
+    # hashes there. Pass launch commands as argv so Codex receives no extra flags.
     os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
     start_dir = cwd.rstrip("/") + "/"
     start_dir = start_dir.replace("#", "##")
     path = os.environ.get("PATH", "")
-    command = "/usr/bin/env PATH=%s %s" % (shlex.quote(path), shlex.quote(claude))
-    p = subprocess.run([exe, "-u", "-S", sock, "new-session", "-d", "-s", name, "-c", start_dir, command],
+    command = ["/usr/bin/env", "PATH=" + path, commands[tool]]
+    if tool == "shell":
+        command.append("-l")
+    p = subprocess.run([exe, "-u", "-S", sock, "new-session", "-d", "-s", name, "-c", start_dir] + command,
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     if p.returncode:
-        return {"ok": False, "note": (p.stderr.decode("utf-8", "replace").strip().splitlines() or
-                                         ["tmux could not create the session"])[-1][:200]}
-    return {"ok": True, "note": "", "name": name, "dir": cwd, "started": True}
+        return dict(response, ok=False, note=(p.stderr.decode("utf-8", "replace").strip().splitlines() or
+                                               ["tmux could not create the session"])[-1][:200])
+    return dict(response, ok=True, note="", name=name, dir=cwd, started=True)
 
 if __name__ == "__main__":
     req = os.environ.get("SW_REQ")
@@ -470,6 +1027,17 @@ if [ "$S" = auto ]; then
   else S=none; fi
 fi
 echo "sched=$S"
+(
+  PATH="$HOME/.local/bin:$HOME/.claude/bin:$PATH"; export PATH
+  echo "@@TOOLS"
+  for t in claude codex; do
+    command -v "$t" >/dev/null 2>&1 && echo "$t=1" || echo "$t=0"
+  done
+  command -v tmux >/dev/null 2>&1 && echo "tmux=1" || echo "tmux=0"
+  command -v python3 >/dev/null 2>&1 && echo "python3=1" || echo "python3=0"
+  shell_status="$(python3 -c 'import os,pwd,shutil; s=os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell; print("1" if s and shutil.which(s) else "0")' 2>/dev/null)"
+  [ "$shell_status" = 1 ] && echo "shell=1" || echo "shell=0"
+)
 if [ "$S" = slurm ]; then
   echo "@@SLURM_Q"
   squeue -u "$U" -h -o '%i|%j|%T|%M|%l|%D|%R|%P|%b|%V' 2>&1 | head -n 300
@@ -517,12 +1085,15 @@ if [ "$S" = none ] || [ "${SW_HOSTINFO:-0}" = 1 ]; then
     [ -n "$tp" ] && "/proc/$tp/exe" ls -F "$TF" 2>/dev/null
   }
 fi
-if command -v python3 >/dev/null 2>&1; then
-  echo "@@CLAUDE_SESSIONS"
-  python3 - 2>/dev/null <<'SWPY'
+(
+  PATH="$HOME/.local/bin:$HOME/.claude/bin:$PATH"; export PATH
+  if command -v python3 >/dev/null 2>&1; then
+    echo "@@AI_SESSIONS"
+    python3 - 2>/dev/null <<'SWPY'
 __SESSIONS__
 SWPY
-fi
+  fi
+)
 echo "@@DISK"
 for d in "$HOME" "${SCRATCH:-}" "/scratch/$U"; do
   [ -n "$d" ] && [ -d "$d" ] && df -P -k "$d" 2>/dev/null | tail -n 1 | sed "s|^|$d |"
@@ -789,6 +1360,10 @@ def parse_probe(out):
     meta = dict(l.split("=", 1) for l in secs.get("META", "").splitlines() if "=" in l)
     res = {"user": meta.get("user"), "host": meta.get("host"), "scheduler": meta.get("sched", "none"),
            "jobs": [], "recent": [], "disk": [], "claude_snaps": [], "claude_logs": None, "claude_sessions": [], "warnings": []}
+    tool_status = dict(l.split("=", 1) for l in secs.get("TOOLS", "").splitlines() if "=" in l)
+    if tool_status:
+        res["tools"] = {name: tool_status.get(name) == "1" for name in ("claude", "codex", "shell")}
+        res["start_ready"] = {name: tool_status.get(name) == "1" for name in ("python3", "tmux")}
     sched = res["scheduler"]
     if sched == "slurm":
         for line in secs.get("SLURM_Q", "").splitlines():
@@ -840,9 +1415,13 @@ def parse_probe(out):
             except ValueError:
                 pass
     try:
-        res["claude_sessions"] = json.loads(secs.get("CLAUDE_SESSIONS", "").strip() or "[]")
+        sessions = json.loads(secs.get("AI_SESSIONS", secs.get("CLAUDE_SESSIONS", "")).strip() or "[]")
+        if not isinstance(sessions, list) or any(not isinstance(row, dict) for row in sessions):
+            raise ValueError("invalid sessions")
+        res["ai_sessions"] = sessions
+        res["claude_sessions"] = [row for row in sessions if row.get("tool", "claude") == "claude"]
     except ValueError:
-        res["warnings"].append("could not read the list of Claude Code sessions")
+        res["warnings"].append("could not read the list of AI sessions")
     logs = secs.get("CLAUDE_LOGS", "").strip()
     if logs.startswith("{"):
         try:
@@ -855,7 +1434,7 @@ def parse_probe(out):
 
 SKIP_PROCS = {"bash", "zsh", "sh", "fish", "dash", "tmux", "tmux:", "screen", "SCREEN", "sshd", "sshd:", "ssh", "sftp-server",
               "vim", "nvim", "vi", "emacs", "nano", "less", "more", "top", "htop", "btop", "nvtop", "watch", "sleep", "ps",
-              "node", "code", "code-server", "claude", "cursor-server", "mosh-server", "tail", "cat", "grep", "awk", "sed",
+              "node", "code", "code-server", "claude", "codex", "cursor-server", "mosh-server", "tail", "cat", "grep", "awk", "sed",
               "systemd", "(sd-pam)", "dbus-daemon", "gpg-agent", "ssh-agent", "login", "su", "sudo"}
 GPU_FREE_UTIL, GPU_FREE_MEM_MIB = 10, 1024
 
@@ -1391,7 +1970,7 @@ def claude_event(args):
 
 
 # ---------------------------------------------------------------------------
-# Claude Code sessions on the servers: list them, send one a message
+# AI sessions on the servers: list them, send one a message
 # ---------------------------------------------------------------------------
 MAX_MESSAGE = 4000
 
@@ -1403,7 +1982,7 @@ def sessions_remote(cluster, req=None):
     profile = 'SW_PATH0="$SW_LOGIN_PATH0"; [ -n "$SW_PATH0" ] || SW_PATH0="$PATH"; unset SW_LOGIN_PATH0\n' if starting else ""
     profile += "[ -r /etc/profile ] && . /etc/profile >/dev/null 2>&1 </dev/null\n"
     if starting:
-        profile += "PATH=\"$PATH:$HOME/.local/bin:$SW_PATH0\"; export PATH\n"
+        profile += "PATH=\"$HOME/.local/bin:$HOME/.claude/bin:$PATH:$SW_PATH0\"; export PATH\n"
     python_check = ('if ! command -v python3 >/dev/null 2>&1; then echo "@@SESSIONS"; '
                     'echo \'{"ok":false,"note":"missing on the server: python3"}\'; exit 0; fi\n') if starting else ""
     script = (env + profile + python_check +
@@ -1441,20 +2020,37 @@ def clean_message(text):
 
 def message_notes(text, row):
     notes = []
+    codex = row.get("tool") == "codex"
     if text.startswith("!"):
-        notes.append("It starts with !, so Claude Code runs it as a shell command without asking.")
+        notes.append("It starts with !, which can run a shell command in Codex." if codex else
+                     "It starts with !, so Claude Code runs it as a shell command without asking.")
     elif text.startswith("/"):
-        notes.append("It starts with /, so Claude Code treats it as a command.")
-    if row.get("status") == "busy":
+        notes.append("It starts with /, which can trigger a Codex command." if codex else
+                     "It starts with /, so Claude Code treats it as a command.")
+    if not codex and row.get("status") == "busy":
         notes.append("Claude is working; the message waits in its queue.")
     if (row.get("tmux") or {}).get("attached"):
         notes.append("Someone has this tmux session open right now (probably you).")
     return notes
 
 
-def message_request(row, text, action="check"):
-    return {"action": action, "pid": row["pid"], "start": row["start"], "session_id": row["session_id"],
-            "pane": (row.get("tmux") or {}).get("pane"), "text": text}
+def message_request(row, text, action="check", remote=False):
+    req = {"action": action, "pid": row["pid"], "start": row["start"], "session_id": row["session_id"],
+           "pane": (row.get("tmux") or {}).get("pane"), "text": text}
+    if row.get("tool"):
+        req["tool"] = row["tool"]
+    if remote:
+        req["remote"] = True
+    return req
+
+
+def ai_sessions(report):
+    rows = report.get("ai_sessions")
+    return rows if isinstance(rows, list) else report.get("claude_sessions") or []
+
+
+def session_tool(row):
+    return "Codex" if row.get("tool") == "codex" else "Claude Code"
 
 
 def session_label(x):
@@ -1466,6 +2062,8 @@ def session_state(x):
     """(words, colour) for a session's state."""
     if x.get("away"):
         return "on another node", dim
+    if x.get("tool") == "codex" and x.get("kind") == "exec":
+        return "running a task", green
     st = x.get("status")
     if st == "waiting":
         return "needs an answer", yellow
@@ -1479,7 +2077,7 @@ def render_sessions(rows):
     for x in rows or []:
         word, col = session_state(x)
         extra = f" ({x['waiting_for']})" if x.get("waiting_for") else ""
-        out.append(f"  {col('◆ ' + word)}{yellow(extra)}  {bold(short_home(x.get('cwd')) or '?')}  {session_label(x)}"
+        out.append(f"  {col('◆ ' + word)}{yellow(extra)}  {session_tool(x)}  {bold(short_home(x.get('cwd')) or '?')}  {session_label(x)}"
                    + dim(f"  up {dur(x.get('secs') or 0)}" + (f"  active {ago(x['last'])}" if x.get("last") else "")
                          + f"  pid {x['pid']}" + (f"  {x['name'][:40]}" if x.get("name") else "")))
     return out
@@ -1517,7 +2115,7 @@ def cmd_sessions(cfg, args):
     for name, r in res.items():
         print(rule(name))
         print("\n".join(render_sessions(r.get("sessions")) or
-                        [red("  ✗ " + r["error"]) if r.get("error") else dim("  no Claude Code sessions")]))
+                        [red("  ✗ " + r["error"]) if r.get("error") else dim("  no AI sessions")]))
     return 0
 
 
@@ -1539,7 +2137,11 @@ def cmd_send(cfg, args):
             print(red(f"{len(hits) or 'no'} sessions match {want} on {cl.name}") + dim("; pick one by pid:"))
             print("\n".join(render_sessions(hits or rows)))
             return 1
-        r = sessions_remote(cl, message_request(hits[0], text))
+        remote = bool(getattr(args, "remote", False))
+        if remote and hits[0].get("tool", "claude") != "claude":
+            print(red("remote control is only available for Claude Code"))
+            return 1
+        r = sessions_remote(cl, message_request(hits[0], text, remote=remote))
         x = r.get("session") or hits[0]
         print(f"{bold(cl.name)}")
         print("\n".join(render_sessions([x])))
@@ -1555,7 +2157,7 @@ def cmd_send(cfg, args):
         if not ask(f"  Type this into {session_label(x)} and press Enter? [y/N] ", "n"):
             print("  not sent")
             return 1
-        r = sessions_remote(cl, message_request(x, text, "send"))
+        r = sessions_remote(cl, message_request(x, text, "send", remote=remote))
     except RuntimeError as e:
         print(red(str(e)))
         return 1
@@ -1569,8 +2171,8 @@ def default_session_name(path):
     return name or "claude"
 
 
-def start_request(cluster, directory, name, action="start-check"):
-    return sessions_remote(cluster, {"action": action, "dir": directory, "name": name})
+def start_request(cluster, directory, name, action="start-check", tool="claude"):
+    return sessions_remote(cluster, {"action": action, "dir": directory, "name": name, "tool": tool})
 
 
 def cmd_start(cfg, args):
@@ -1583,22 +2185,23 @@ def cmd_start(cfg, args):
         print(red("tmux name must match [A-Za-z0-9_-]{1,40}"))
         return 1
     try:
-        r = start_request(cl, args.directory, name)
+        r = start_request(cl, args.directory, name, tool=args.tool)
         if not r.get("ok"):
             print(red(r.get("note") or "could not check the server"))
             return 1
-        preview = f"Start Claude in {args.directory} as detached tmux session {name} on {cl.name}."
+        preview = f"Start {r.get('command', args.tool)} in {args.directory} as detached tmux session {name} on {cl.name}."
         print(bold(cl.name))
         print(f"  directory: {args.directory}")
         print(f"  tmux session: {name}")
-        print(f"  command: claude")
+        print(f"  tool: {args.tool}")
+        print(f"  command: {r.get('command', args.tool)}")
         if args.dry_run:
             print(dim("  dry run: nothing was started"))
             return 0
         if not ask("  " + preview + " [y/N] ", "n"):
             print("  not started")
             return 1
-        r = start_request(cl, args.directory, name, "start")
+        r = start_request(cl, args.directory, name, "start", args.tool)
     except RuntimeError as e:
         print(red(str(e)))
         return 1
@@ -1611,7 +2214,7 @@ def cmd_start(cfg, args):
 
 def cmd_remote(cfg, args):
     return cmd_send(cfg, argparse.Namespace(cluster=args.cluster, session=args.session,
-                                             message="/remote-control", dry_run=False))
+                                             message="/remote-control", dry_run=False, remote=True))
 
 
 class Messenger:
@@ -1628,14 +2231,19 @@ class Messenger:
         if action == "start":
             directory = str(q.get("dir") or "")
             name = str(q.get("name") or default_session_name(directory))
+            tool = str(q.get("tool") or "claude")
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
                 return {"ok": False, "note": "tmux name must match [A-Za-z0-9_-]{1,40}"}
-            r = start_request(cl, directory, name)
+            if tool not in ("claude", "codex", "shell"):
+                return {"ok": False, "note": "tool must be claude, codex or shell"}
+            r = start_request(cl, directory, name, tool=tool)
             if not r.get("ok"):
                 return {"ok": False, "note": r.get("note") or "could not check the server"}
-            req = {"action": "start", "dir": directory, "name": name}
-            result = {"action": action, "cluster": cl.name, "dir": directory, "name": name,
-                      "preview": f"Start Claude in {directory} as detached tmux session {name} on {cl.name}."}
+            req = {"action": "start", "dir": directory, "name": name, "tool": tool}
+            result = {"action": action, "cluster": cl.name, "dir": directory, "name": name, "tool": tool,
+                      "tools": r.get("tools", {}), "start_ready": r.get("start_ready", {}),
+                      "command": r.get("command", tool),
+                      "preview": f"Start {r.get('command', tool)} in {directory} as detached tmux session {name} on {cl.name}."}
         elif action in ("send", "remote"):
             text = "/remote-control" if action == "remote" else q.get("text")
             text, bad = clean_message(text)
@@ -1643,12 +2251,14 @@ class Messenger:
                 return {"ok": False, "note": bad}
             row = {"pid": int(q.get("pid") or 0), "start": str(q.get("start") or ""),
                    "session_id": str(q.get("session_id") or "")}
-            req = message_request(row, text, "check")
+            req = message_request(row, text, "check", remote=action == "remote")
             r = sessions_remote(cl, req)
             if not r["ok"]:
                 return {"ok": False, "note": r["note"]}
             x = r["session"]
-            req = message_request(x, text, "send")
+            if action == "remote" and x.get("tool", "claude") != "claude":
+                return {"ok": False, "note": "remote control is only available for Claude Code"}
+            req = message_request(x, text, "send", remote=action == "remote")
             result = {"action": action, "cluster": cl.name, "session": x, "text": text,
                       "notes": message_notes(text, x)}
         else:
@@ -2625,15 +3235,16 @@ def render_text(snap, cfg=None):
                           + (dim(f"  last ok {ago(r['last_ok'])}") if r.get("last_ok") else "")))
             continue
         hi = r.get("hostinfo") or {}
-        if r.get("scheduler") == "none" and not r.get("jobs") and not hi.get("gpus") and not r.get("claude_sessions"):
+        sessions = ai_sessions(r)
+        if r.get("scheduler") == "none" and not r.get("jobs") and not hi.get("gpus") and not sessions:
             continue  # a machine that only reports Claude usage (e.g. your Mac)
         via = f" · via {r['via']} {ago(r.get('checked'))}" if r.get("via") else f" · {r.get('took')}s"
         kind = ("gpu server" if hi.get("gpus") else "server") if r.get("scheduler") == "none" else r.get("scheduler")
         L.append(rule(f"{name}", dim(f"{kind} · {r.get('user')}@{r.get('host')}{via}")))
         L.extend(render_hostinfo(hi, r.get("user")))
-        if r.get("claude_sessions"):
-            L.append(dim("  Claude Code sessions"))
-            L.extend(render_sessions(r["claude_sessions"]))
+        if sessions:
+            L.append(dim("  AI sessions"))
+            L.extend(render_sessions(sessions))
         jobs = sorted(r.get("jobs") or [], key=lambda j: (j["state"] != "RUNNING", j["id"]))
         if not jobs:
             L.append(dim("  no jobs in the queue"))
@@ -2736,11 +3347,16 @@ def render_swiftbar(snap, cfg):
             continue
         jobs = r.get("jobs") or []
         gpus = (r.get("hostinfo") or {}).get("gpus") or []
-        if r.get("scheduler") == "none" and not jobs and not gpus and not r.get("claude_sessions"):
+        sessions = ai_sessions(r)
+        if r.get("scheduler") == "none" and not jobs and not gpus and not sessions:
             continue
         kind = "server" if r.get("scheduler") == "none" else r.get("scheduler")
         label = f"{sum(1 for g in gpus if g.get('free'))}/{len(gpus)} GPUs free" if gpus else f"{len(jobs)} jobs, {kind}"
         out.append(f"{name}  ({label}) | font=Menlo-Bold size=12")
+        for x in sessions[:12]:
+            state, _ = session_state(x)
+            folder = re.sub(r"[\r\n|]", " ", short_home(x.get("cwd"))) or "?"
+            out.append(f"--{session_tool(x)}: {state} · {folder[:60]} | font=Menlo size=12")
         for j in jobs[:12]:
             ic = STATE_ICON.get(j["state"], "·")
             out.append(f"{ic} {j['id']} {j['name'][:24]}  {j.get('elapsed') or ''} | font=Menlo size=12 "
@@ -2814,7 +3430,7 @@ tr:first-child td{border-top:0}td.id{color:var(--mute);font:12px ui-monospace,Me
 .dh{display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid var(--line)}.dh .sp{flex:1}
 #logb{flex:1;margin:0;padding:14px 18px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap}
 #msg{display:none;position:fixed;inset:0;background:rgba(0,0,0,.35);align-items:center;justify-content:center;z-index:10}#msg .card{width:min(560px,94vw);max-height:94vh;overflow:auto}
-#msg textarea,#msg input{width:100%;margin-top:12px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;font-size:16px}
+#msg textarea,#msg input,#msg select{width:100%;margin-top:12px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;font-size:16px}
 #msg textarea{resize:vertical}
 #msgr{margin:12px 0 0;padding:10px 12px;background:var(--track);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto;font:12.5px/1.5 ui-monospace,Menlo,monospace}
 .mb{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px}button:disabled{opacity:.45;cursor:default}
@@ -2834,7 +3450,7 @@ button{background:var(--card);color:var(--ink);border:1px solid var(--line);bord
 <span class="mute small" id="upd"></span><button onclick="load(1)">Refresh</button></header>
 <main id="main"><div class="card">Loading…</div></main>
 <div id="logs" onclick="if(event.target.id=='logs')this.style.display='none'"><div class="drawer"><div class="dh"><b id="logt"></b><span class="sp"></span><button onclick="$('#logs').style.display='none'">Close</button></div><pre id="logb"></pre></div></div>
-<div id="msg"><div class="card"><b id="msgh"></b><div class="small mute" id="msgw"></div><textarea id="msgt" rows="5" maxlength="4000" aria-label="Message" placeholder="What should Claude do next?"></textarea><input id="msgdir" aria-label="Working directory" placeholder="Absolute working directory on the server" autocomplete="off"><input id="msgname" aria-label="Session name" placeholder="Optional tmux session name" autocomplete="off"><pre id="msgr"></pre>
+<div id="msg"><div class="card"><b id="msgh"></b><div class="small mute" id="msgw"></div><textarea id="msgt" rows="5" maxlength="4000" aria-label="Message" placeholder="What should this session do next?"></textarea><select id="msgtool" aria-label="Tool" aria-describedby="msgtoolswhy"></select><div class="small mute" id="msgtoolswhy"></div><input id="msgdir" aria-label="Working directory" placeholder="Absolute working directory on the server" autocomplete="off"><input id="msgname" aria-label="Session name" placeholder="Optional tmux session name" autocomplete="off"><pre id="msgr"></pre>
 <div class="hint" id="msgn" role="status"></div><div class="mb"><button id="msgx" onclick="msgBack()">Cancel</button><button id="msgb" onclick="msgNext()">Review message</button></div></div></div>
 <script>
 const PAGE_VERSION="__STACKWATCH_VERSION__";
@@ -2872,12 +3488,16 @@ ${pr!==null?`<div class="prog"><i style="width:${pr}%"></i></div>`:""}</td>
 <td style="text-align:right;white-space:nowrap"><span class="st ${j.state}"><span class="dot" style="background:currentColor"></span>${j.state.toLowerCase()}</span>
 <div class="small mute">${esc(j.elapsed||"")}${j.limit&&!fin?" / "+esc(j.limit):""}${fin&&j.exit&&j.state!="COMPLETED"?" · exit "+esc(j.exit):""}</div></td></tr>`}
 const shome=p=>String(p||"?").replace(/^\/(home|Users)\/[^/]+(?=\/|$)/,"~");const stmux=x=>x.tmux?"tmux "+x.tmux.session+":"+x.tmux.where:"not in tmux";
-function sessRow(x,n,c,canControl){const[w,k]=x.away?["on another node","mute"]:x.status=="waiting"?["needs an answer","PENDING"]:x.status=="idle"?["waiting for input","COMPLETED"]:x.status=="busy"?["working","RUNNING"]:["running","mute"];
+const sessionRows=c=>Array.isArray(c.ai_sessions)?c.ai_sessions:c.claude_sessions||[];
+const toolNames={claude:"Claude Code",codex:"Codex",shell:"Login shell"};
+const sessionTool=x=>x.tool==="codex"?toolNames.codex:toolNames.claude;
+function sessRow(x,n,c,canControl){const task=x.tool==="codex"&&x.kind==="exec";
+const[w,k]=x.away?["on another node","mute"]:task?["running a task","RUNNING"]:x.status=="waiting"?["needs an answer","PENDING"]:x.status=="idle"?["waiting for input","COMPLETED"]:x.status=="busy"?["working","RUNNING"]:["running","mute"];
 const whyId="why-"+encodeURIComponent(n)+"-"+encodeURIComponent(x.pid);
 const attrs=`data-c="${esc(n)}" data-p="${esc(x.pid)}"${x.why?` disabled aria-describedby="${whyId}"`:""}`;
-return `<div class="sess${x.status=="waiting"?" waitrow":""}"><div class="sessinfo"><div class="sessdetail"><b title="${esc(x.cwd)}">${esc(shome(x.cwd))}</b><div class="small mute">${esc(stmux(x))}${x.name?" · "+esc(x.name):""}${x.waiting_for?" · "+esc(x.waiting_for):""}</div></div>
+return `<div class="sess${x.status=="waiting"?" waitrow":""}" data-tool="${x.tool==="codex"?"codex":"claude"}"><div class="sessinfo"><div class="sessdetail"><b title="${esc(x.cwd)}">${esc(shome(x.cwd))}</b><div class="small mute">${sessionTool(x)} · ${esc(stmux(x))}${x.name?" · "+esc(x.name):""}${x.waiting_for?" · "+esc(x.waiting_for):""}</div></div>
 <div class="sessstate"><span class="st ${k}"><span class="dot" style="background:currentColor"></span>${w}</span><div class="small mute">up ${dur(x.secs)}${x.last?" · active "+ago(x.last):""}</div></div></div>
-${c.pushed?"":`<div class="sessactions">${canControl?`<button class="remote" ${attrs}>Remote control</button>`:""}<button class="msg" ${attrs}>Message</button></div>${x.why?`<div class="small mute sesswhy" id="${whyId}">${esc(x.why)}</div>`:""}`}</div>`}
+${c.pushed||task?"":`<div class="sessactions">${canControl&&x.tool!=="codex"?`<button class="remote" ${attrs}>Remote control</button>`:""}<button class="msg" ${attrs}>Message</button></div>${x.why?`<div class="small mute sesswhy" id="${whyId}">${esc(x.why)}</div>`:""}`}</div>`}
 function render(d){DEMO=!!d.demo;SNAP=d;
 const host=location.hostname.toLowerCase();const canControl=!DEMO&&(host==="127.0.0.1"||host==="localhost"||location.protocol==="https:"&&!!d.remote_control&&host.endsWith(".ts.net"));
 let run=0,pend=0;for(const c of Object.values(d.clusters||{}))for(const j of c.jobs||[]){run+=j.state=="RUNNING";pend+=j.state=="PENDING"||j.state=="HELD"}
@@ -2906,16 +3526,16 @@ const lab=st=="waiting"?"needs you":st=="working"?"working "+dur(Date.now()/1e3-
 const sub=st=="waiting"?esc(s.message||""):st=="idle"&&s.summary?"last: "+esc(s.summary):esc(s.model||"");
 h+=`<tr${st=="waiting"?' class="waitrow"':""}><td><span class="dot" style="background:${col}"></span> <b>${esc(s.host)}</b>:${esc(s.dir||"?")}<div class="small mute">${sub}</div></td>
 <td style="text-align:right;white-space:nowrap">${lab?`<span class="st" style="color:${col}">${lab}</span>`:""}<div class="small mute">${s.ctx!=null?"ctx "+Math.round(s.ctx)+"% · ":""}${s.cost?"$"+s.cost.toFixed(2)+" · ":""}${ago(s.seen)}</div></td></tr>`}h+=`</table>`}
-if(!cl.has_events&&!Object.values(d.clusters||{}).some(c=>c.ok&&c.claude_sessions?.length))h+=`<div class="hint">Add the session hooks (<code>stackwatch hooks</code>) to see which Claude sessions are working or waiting for you.</div>`;
+if(!cl.has_events&&!Object.values(d.clusters||{}).some(c=>c.ok&&sessionRows(c).some(x=>x.tool!=="codex")))h+=`<div class="hint">Add the session hooks (<code>stackwatch hooks</code>) to see which Claude sessions are working or waiting for you.</div>`;
 h+=`</section>`;
 for(const[n,c]of Object.entries(d.clusters||{})){
 if(!c.ok){h+=`<section class="card"><h2>${esc(n)}<span class="sp"></span><span class="badge bad">offline</span></h2><div class="err">${esc(c.error)}</div>${c.last_ok?`<div class="hint">last reached ${ago(c.last_ok)}</div>`:""}${(c.last_jobs||[]).length?`<div class="small mute" style="margin:10px 0 2px">Last known jobs</div><table class="stale">${c.last_jobs.map(j=>jobRow(j,0,n)).join("")}</table>`:""}</section>`;continue}
 const jobs=(c.jobs||[]).slice().sort((a,b)=>(a.state!="RUNNING")-(b.state!="RUNNING"));const rec=(c.recent||[]).slice(-5).reverse();
-const hi=c.hostinfo||{};const cs=c.claude_sessions||[];if(c.scheduler=="none"&&!(c.jobs||[]).length&&!(hi.gpus||[]).length&&!cs.length&&!canControl)continue;
-h+=`<section class="card"><h2><span>${esc(n)}</span><span class="sp"></span>${canControl&&!c.pushed?`<button class="start" data-c="${esc(n)}">Start Claude</button>`:""}<span class="badge">${c.scheduler=="none"?(hi.gpus?.length?"gpu server":"server"):esc(c.scheduler)} · ${esc(c.user)}@${esc(c.host)}${c.via?" · via "+esc(c.via)+" "+ago(c.checked):""}</span></h2>`;
+const hi=c.hostinfo||{};const cs=sessionRows(c);if(c.scheduler=="none"&&!(c.jobs||[]).length&&!(hi.gpus||[]).length&&!cs.length&&!canControl)continue;
+h+=`<section class="card"><h2><span>${esc(n)}</span><span class="sp"></span>${canControl&&!c.pushed?`<button class="start" data-c="${esc(n)}">Start…</button>`:""}<span class="badge">${c.scheduler=="none"?(hi.gpus?.length?"gpu server":"server"):esc(c.scheduler)} · ${esc(c.user)}@${esc(c.host)}${c.via?" · via "+esc(c.via)+" "+ago(c.checked):""}</span></h2>`;
 h+=hostBlock(hi);
 h+=jobs.length?`<table>${jobs.map(j=>jobRow(j,0,n)).join("")}</table>`:`<div class="mute">${c.scheduler=="none"?"None of your long-running processes here.":"Nothing in the queue."}</div>`;
-if(cs.length)h+=`<div class="small mute" style="margin:12px 0 2px">Claude Code sessions</div><div>${cs.map(x=>sessRow(x,n,c,canControl)).join("")}</div>`;
+if(cs.length)h+=`<div class="small mute" style="margin:12px 0 2px">AI sessions</div><div>${cs.map(x=>sessRow(x,n,c,canControl)).join("")}</div>`;
 if((hi.tmux||[]).length)h+=`<div class="disk">tmux: ${hi.tmux.map(t=>`<span>${t.attached?"<b>"+esc(t.name)+"</b>":esc(t.name)} (${esc(t.windows)})</span>`).join("")}</div>`;
 if(rec.length)h+=`<div class="small mute" style="margin:12px 0 2px">Recently finished</div><table>${rec.map(j=>jobRow(j,1,n)).join("")}</table>`;
 if((c.disk||[]).length)h+=`<div class="disk">${c.disk.map(x=>`<span>${esc(x.path.replace(/^\/home\/[^/]+|^\/Users\/[^/]+/,"~"))} <b class="${x.pct>90?"FAILED":x.pct>75?"PENDING":""}">${x.pct}%</b> · ${diskSize(x.free_gb)} free</span>`).join("")}</div>`;
@@ -2938,28 +3558,35 @@ $("#logb").textContent=(r.note?"⚠ "+r.note+"\n\n":"")+(r.files||[]).map(f=>"�
 $("#logb").scrollTop=1e9}catch(e){$("#logb").textContent="Could not load the log."}});
 let DEMO=false,SNAP={},MSG={},statusFailed=false,retryTimer;
 const post=async b=>{const r=await fetch("api/message",{method:"POST",headers:{"Content-Type":"application/json","X-Stackwatch":"1"},body:JSON.stringify(b)});return r.json()};
+function startOptions(c){const labels={claude:"Install Claude Code",codex:"Install Codex CLI",shell:"No executable login shell"};
+const needs=Object.keys(c.start_ready||{}).filter(k=>["python3","tmux"].includes(k)&&c.start_ready[k]===false);
+const missing=Object.fromEntries(Object.keys(toolNames).map(k=>[k,needs.length?"Requires "+needs.join(" and "):!c.tools?"Tool not reported by the last probe":c.tools[k]!==true?labels[k]:""]));
+$("#msgtool").innerHTML=Object.entries(toolNames).map(([k,v])=>`<option value="${k}"${missing[k]?" disabled":""}>${v}${missing[k]?" — "+esc(missing[k]):""}</option>`).join("");
+$("#msgtool").value=Object.keys(missing).find(k=>!missing[k])||"";
+$("#msgtoolswhy").textContent=needs.length?"Install "+needs.join(" and ")+" on this server, then refresh.":!c.tools?"Run a fresh probe from Stackwatch 0.10 or later to see available tools.":Object.keys(missing).filter(k=>missing[k]).map(k=>missing[k]+".").join(" ");}
 function msgShow(step,note){$("#msg").style.display="flex";$("#msgn").textContent=note||"";$("#msgt").style.display=step=="write"&&MSG.action=="send"?"":"none";
-$("#msgdir").style.display=step=="write"&&MSG.action=="start"?"":"none";$("#msgname").style.display=step=="write"&&MSG.action=="start"?"":"none";$("#msgr").style.display=step=="review"?"":"none";
-$("#msgb").style.display=step=="write"||step=="review"?"":"none";$("#msgb").disabled=false;
-$("#msgb").textContent=step=="review"?{remote:"Turn on remote control",start:"Start Claude",send:"Send"}[MSG.action]:MSG.action=="start"?"Review start":"Review message";
+const choosing=step=="write"&&MSG.action=="start";for(const id of ["#msgtool","#msgtoolswhy","#msgdir","#msgname"])$(id).style.display=choosing?"":"none";
+$("#msgr").style.display=step=="review"?"":"none";
+$("#msgb").style.display=step=="write"||step=="review"?"":"none";$("#msgb").disabled=choosing&&!$("#msgtool").value;
+$("#msgb").textContent=step=="review"?{remote:"Turn on remote control",start:"Start "+toolNames[MSG.tool],send:"Send"}[MSG.action]:MSG.action=="start"?"Review start":"Review message";
 $("#msgx").textContent=step=="review"&&MSG.action!="remote"?"Back":step=="done"?"Close":"Cancel";MSG.step=step}
 document.addEventListener("click",ev=>{const b=ev.target.closest("button.msg");if(!b)return;
-const x=((SNAP.clusters[b.dataset.c]||{}).claude_sessions||[]).find(x=>x.pid==b.dataset.p);if(!x)return;
-MSG={action:"send",c:b.dataset.c,x};$("#msgh").textContent="Message Claude on "+b.dataset.c;$("#msgw").textContent=shome(x.cwd)+" · "+stmux(x);$("#msgt").value="";msgShow("write",DEMO?"Demo data: there is no session to send to.":"");$("#msgt").focus()});
+const x=sessionRows(SNAP.clusters[b.dataset.c]||{}).find(x=>x.pid==b.dataset.p);if(!x||x.tool==="codex"&&x.kind==="exec"||b.disabled)return;
+MSG={action:"send",c:b.dataset.c,x};$("#msgh").textContent="Message "+sessionTool(x)+" on "+b.dataset.c;$("#msgw").textContent=shome(x.cwd)+" · "+stmux(x);$("#msgt").value="";msgShow("write",DEMO?"Demo data: there is no session to send to.":"");$("#msgt").focus()});
 document.addEventListener("click",async ev=>{const b=ev.target.closest("button.remote");if(!b||b.disabled)return;
-const x=((SNAP.clusters[b.dataset.c]||{}).claude_sessions||[]).find(x=>x.pid==b.dataset.p);if(!x)return;
+const x=sessionRows(SNAP.clusters[b.dataset.c]||{}).find(x=>x.pid==b.dataset.p);if(!x||x.tool==="codex")return;
 MSG={action:"remote",c:b.dataset.c,x};$("#msgh").textContent="Turn on remote control";$("#msgw").textContent=shome(x.cwd)+" · "+stmux(x);msgShow("check");$("#msgx").focus();await msgNext()});
 document.addEventListener("click",ev=>{const b=ev.target.closest("button.start");if(!b)return;
-MSG={action:"start",c:b.dataset.c};$("#msgh").textContent="Start Claude on "+b.dataset.c;$("#msgw").textContent="Choose an absolute working directory on the server.";$("#msgdir").value="";$("#msgname").value="";msgShow("write",DEMO?"Demo data: Claude cannot be started from demo data.":"");$("#msgdir").focus()});
+MSG={action:"start",c:b.dataset.c};$("#msgh").textContent="Start on "+b.dataset.c;$("#msgw").textContent="Choose a tool and an absolute working directory on the server.";$("#msgdir").value="";$("#msgname").value="";startOptions(SNAP.clusters[b.dataset.c]||{});msgShow("write");$("#msgtool").focus()});
 async function msgNext(){const b=$("#msgb"),m=MSG;if(b.disabled||!["check","write","review"].includes(m.step))return;
-b.disabled=true;$("#msgn").textContent=m.step=="review"?(m.action=="start"?"Starting Claude…":"Sending…"):"Checking the server…";
+b.disabled=true;$("#msgn").textContent=m.step=="review"?(m.action=="start"?"Starting…":"Sending…"):"Checking the server…";
 const retry=m.action=="remote"?"done":"write";
 try{if(m.step!="review"){let q={cluster:m.c};if(m.action=="send")Object.assign(q,{pid:m.x.pid,start:m.x.start,session_id:m.x.session_id,text:$("#msgt").value});
 else if(m.action=="remote")Object.assign(q,{action:"remote",pid:m.x.pid,start:m.x.start,session_id:m.x.session_id});
-else{const dir=$("#msgdir").value.trim();if(!dir)return msgShow("write","Enter an absolute working directory on the server.");Object.assign(q,{action:"start",dir,name:$("#msgname").value.trim()})}
+else{const dir=$("#msgdir").value.trim(),tool=$("#msgtool").value;if(!dir)return msgShow("write","Enter an absolute working directory on the server.");if(!Object.hasOwn(toolNames,tool))return msgShow("write","Choose an available tool.");m.tool=tool;Object.assign(q,{action:"start",dir,tool,name:$("#msgname").value.trim()})}
 const r=await post(q);if(m!==MSG)return;if(!r.ok)return msgShow(retry,"Can't prepare this action: "+r.note);m.token=r.token;
 $("#msgr").textContent=r.preview||r.text||"Ready for confirmation.";const note=m.action=="start"?"Confirm only if this action and server are correct.":"This will be typed into "+stmux(r.session)+" on "+r.cluster+", followed by Enter. "+(r.notes||[]).join(" ");msgShow("review",note)}
-else{const r=await post({token:m.token});if(m!==MSG)return;const done=m.action=="start"?"Claude started in tmux "+(r.name||"session")+".":m.action=="remote"?"Sent /remote-control. Claude may ask you once to enable it in this session’s own terminal.":"Sent.";msgShow(r.ok?"done":retry,r.ok?done:(m.action=="start"?"Not started: ":"Not sent: ")+r.note);if(r.ok)load(1)}}
+else{const r=await post({token:m.token});if(m!==MSG)return;const done=m.action=="start"?toolNames[m.tool]+" started in tmux "+(r.name||"session")+".":m.action=="remote"?"Sent /remote-control. Claude may ask you once to enable it in this session’s own terminal.":"Sent.";msgShow(r.ok?"done":retry,r.ok?done:(m.action=="start"?"Not started: ":"Not sent: ")+r.note);if(r.ok)load(1)}}
 catch(e){if(m===MSG)msgShow(retry,"No answer from the dashboard server. Look at the session before trying again.")}}
 function msgBack(){if(MSG.step=="review"&&MSG.action!="remote"&&!$("#msgb").disabled){MSG={...MSG};msgShow("write")}else{MSG={};$("#msg").style.display="none"}}
 function updateStatus(){const t=SNAP.ts,old=statusFailed||(!DEMO&&t&&Date.now()/1e3-t>180);
@@ -2969,7 +3596,7 @@ const left=a.retry_at*1e3-Date.now();
 node.textContent="Azure: rate-limited, retrying "+(left>0?"at "+clk(a.retry_at):"now")+(a.ts?" · numbers from "+ago(a.ts):"");
 if(left>0)retryTimer=setTimeout(updateAzureRetry,Math.min(left,2147483647))}
 function reloadForVersion(version){if(!version||version==PAGE_VERSION||$("#msg").style.display=="flex"||$("#logs").style.display=="flex"
-||document.activeElement?.matches("input,textarea,[contenteditable]:not([contenteditable=false])"))return false;
+||document.activeElement?.matches("input,textarea,select,[contenteditable]:not([contenteditable=false])"))return false;
 try{const key="stackwatch:reload:"+PAGE_VERSION+":"+version;if(sessionStorage.getItem(key))return false;sessionStorage.setItem(key,"1")}
 catch(e){return false} // Without session storage we can't guarantee a single reload.
 location.reload();return true}
@@ -3297,7 +3924,7 @@ def demo_snapshot():
                    "hostinfo": {"os": "Linux", "ncpu": 64, "load": [21.4, 19.8, 18.0], "mem": {"total_gb": 503.5, "used_pct": 47},
                                 "gpus": [gpu(0, "A100-SXM4-80GB", 97, 61200, 81920, 71, [pr(48211, "researcher", "train_qadapt.py", 61000, True)]),
                                          gpu(1, "A100-SXM4-80GB", 95, 60800, 81920, 69, [pr(48211, "researcher", "train_qadapt.py", 60600, True)]),
-                                         gpu(2, "A100-SXM4-80GB", 88, 40100, 81920, 66, [pr(51102, "rohan", "python", 40000)]),
+                                         gpu(2, "A100-SXM4-80GB", 88, 40100, 81920, 66, [pr(51102, "teammate", "python", 40000)]),
                                          gpu(3, "A100-SXM4-80GB", 0, 4, 81920, 34, [])],
                                 "tmux": [{"name": "qadapt-r4", "windows": "3", "attached": False, "created": t - 12000, "activity": t - 30},
                                          {"name": long_tmux, "windows": "1", "attached": True, "created": t - 50000, "activity": t - 95}]},
@@ -3322,7 +3949,7 @@ def demo_snapshot():
         "render-node": {"ok": True, "scheduler": "none", "user": "researcher", "host": "render-node", "took": 0.9, "checked": t, "last_ok": t,
                   "hostinfo": {"os": "Linux", "ncpu": 32, "load": [6.1, 5.9, 6.3], "mem": {"total_gb": 251.6, "used_pct": 62},
                                "gpus": [gpu(0, "RTX A6000", 99, 44100, 49140, 79, [pr(77190, "researcher", "whisper_ft.py", 44000, True)]),
-                                        gpu(1, "RTX A6000", 76, 30500, 49140, 72, [pr(80112, "priya", "train.py", 30400)])],
+                                        gpu(1, "RTX A6000", 76, 30500, 49140, 72, [pr(80112, "teammate", "train.py", 30400)])],
                                "tmux": [{"name": "transcription", "windows": "2", "attached": False, "created": t - 30000, "activity": t - 10}]},
                   "jobs": [{"id": "77190", "name": "whisper_ft.py", "state": "RUNNING", "kind": "proc", "elapsed": "07:55:12",
                             "limit": "", "nodes": "", "where": "GPU 0", "reason": "", "queue": "", "gres": "43G GPU mem"}],
@@ -3340,6 +3967,17 @@ def demo_snapshot():
         "hpc": {"ok": False, "error": "no report from the mac agent for 4h00m (agent stopped, or the machine is off)",
                 "checked": t - 4 * 3600, "last_ok": t - 4 * 3600, "last_jobs": []},
     }
+    node = clusters["gpu-node"]
+    node["tools"] = {"claude": True, "codex": True, "shell": True}
+    node["start_ready"] = {"python3": True, "tmux": True}
+    node["ai_sessions"] = [dict(row, tool="claude") for row in node["claude_sessions"]] + [
+        {"pid": 41231, "start": "3", "session_id": "", "tool": "codex", "kind": "interactive",
+         "cwd": "/home/researcher/retrieval-evaluation", "status": "idle", "secs": 1800, "last": t - 200,
+         "tmux": {"session": "eval-review", "where": "0.0", "pane": "%5", "attached": False}, "why": ""},
+        {"pid": 41232, "start": "4", "session_id": "", "tool": "codex", "kind": "exec",
+         "cwd": "/home/researcher/retrieval-evaluation", "status": "busy", "secs": 90, "last": t - 5,
+         "tmux": {"session": "eval-task", "where": "0.0", "pane": "%6", "attached": False}},
+    ]
     claude = collect_claude(cfg, clusters, usage={}, local_snapshots=False)
     events = [
         {"ts": t - 7300, "kind": "done", "cluster": "batch-node", "title": "✅ bm25-index-build completed on batch-node",
@@ -3434,7 +4072,7 @@ def cmd_doctor(cfg):
         r = run_probe(cl, timeout=30)
         if r.get("ok"):
             ok(f"{cl.name}: {r['scheduler']} as {r['user']}@{r['host']} in {r['took']}s, {len(r['jobs'])} jobs"
-               + f", {len(r['claude_sessions'])} Claude sessions"
+               + f", {len(ai_sessions(r))} AI sessions"
                + (f", Claude logs: {r['claude_logs']['files']} files" if r.get("claude_logs") else ""))
             if r["scheduler"] == "none":
                 meh(f"{cl.name}: no squeue/qstat on the login shell PATH; set `scheduler =` or check modules")
@@ -5078,6 +5716,10 @@ export STACKWATCH_CONFIG=/etc/stackwatch/config.ini STACKWATCH_STATE=/var/lib/st
 /opt/stackwatch/stackwatch sessions
 ```
 
+`stackwatch sessions` lists Claude Code and Codex. Use `stackwatch start SERVER DIR --tool codex`
+or choose `claude` or `shell` to start a detached tmux session after review. Use Messenger
+for interactive sessions at a suitable prompt. Remote Control is a Claude Code feature.
+
 {codex}
 
 ## Owner's rules
@@ -5701,6 +6343,8 @@ def main(argv=None):
     p.add_argument("message"); p.add_argument("--dry-run", action="store_true", help="check everything, type nothing")
     p = sub.add_parser("start"); p.add_argument("cluster"); p.add_argument("directory")
     p.add_argument("--name", help="tmux session name (letters, digits, _ and -, up to 40 characters)")
+    p.add_argument("--tool", choices=("claude", "codex", "shell"), default="claude",
+                   help="tool to start (default: claude)")
     p.add_argument("--dry-run", action="store_true", help="check the server and session name, start nothing")
     p = sub.add_parser("remote"); p.add_argument("cluster"); p.add_argument("session", help="tmux session, pid, session id or name")
     p = sub.add_parser("logs"); p.add_argument("cluster"); p.add_argument("job")
