@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""revive: snapshot tmux sessions (and the Claude Code / Codex sessions inside them)
+and bring them back after a reboot, on the central VM and on opt-in servers.
+
+Additive module for stackwatch. Stdlib only. The host-side half (probe/apply) is
+Python 3.6 compatible because it is piped over SSH to cluster login nodes.
+
+  revive snapshot [HOST...]        save what runs now (HOST "local" = this machine)
+  revive list [HOST]               saved snapshots
+  revive show [HOST] [--from N]    what a restore would bring back
+  revive restore [HOST] [--from N|FILE] [--only S1,S2] [--dry-run] [--any-node]
+  revive tick                      timer entry: detect reboots, auto-restore, snapshot
+  revive status [--json]           last snapshot and restore per host
+  revive units [--user U] [--bin PATH]   systemd service + timer for the VM
+  revive hook-record               SessionStart hook: map Claude pid -> session id
+
+Restore never touches a tmux session that already exists, never reruns a plain
+command (training jobs etc.), never reruns `claude -p` or `codex exec`, and resumes
+Claude/Codex by session id where it can find one.
+"""
+import base64
+import configparser
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+SEP = "|rv|"  # tmux escapes control characters in -F output
+SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
+INTERP = {"node", "nodejs", "bun", "deno", "env", "sh", "bash", "dash", "zsh", "python", "python3"}
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+FMT = SEP.join(["#{session_name}", "#{window_index}", "#{window_name}", "#{window_layout}",
+                "#{window_active}", "#{pane_index}", "#{pane_pid}", "#{pane_current_path}",
+                "#{pane_active}"])
+
+CLAUDE_SUBS = {"remote-control", "mcp", "config", "doctor", "update", "install", "plugin",
+               "migrate-installer", "setup-token", "agents"}
+CLAUDE_VAL = {"--model", "--permission-mode", "--add-dir", "--allowedTools", "--allowed-tools",
+              "--disallowedTools", "--disallowed-tools", "--mcp-config", "--append-system-prompt",
+              "--system-prompt", "--settings", "--agents", "--agent", "--fallback-model",
+              "--setting-sources", "--plugin-dir", "--output-format", "--input-format", "--betas"}
+CODEX_NONINT = {"exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server",
+                "completion", "apply", "a", "sandbox", "debug", "cloud", "features", "help"}
+CODEX_VAL = {"-m", "--model", "-p", "--profile", "-c", "--config", "-s", "--sandbox",
+             "-a", "--ask-for-approval", "-C", "--cd", "-i", "--image", "--add-dir"}
+
+
+def run(cmd, inp=None):
+    return subprocess.run(cmd, input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True)
+
+
+def tmux_cmd(opts, *a):
+    base = ["tmux"] + (["-L", opts["socket"]] if opts.get("socket") else [])
+    return base + list(a)
+
+
+def qjoin(argv):
+    return " ".join(shlex.quote(x) for x in argv)
+
+
+# ---------------------------------------------------------------- host side: probe
+
+def node():
+    return os.environ.get("REVIVE_NODE") or socket.gethostname()
+
+
+def boot_id():
+    path = os.environ.get("REVIVE_BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return "unknown"
+
+
+def proc_table():
+    table = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % d) as f:
+                st = f.read()
+            rest = st[st.rindex(")") + 2:].split()
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                raw = f.read().rstrip(b"\0")
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0")] if raw else []
+            table[int(d)] = {"ppid": int(rest[1]), "start": int(rest[19]), "argv": argv}
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def btime():
+    try:
+        with open("/proc/stat") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def classify(argv):
+    """-> (kind, args after the program). kind: claude | codex | shell | other."""
+    for i, a in enumerate(argv[:4]):
+        if i and not all(os.path.basename(x) in INTERP or x.startswith("-") for x in argv[:i]):
+            break
+        b = os.path.basename(a)
+        if b == "claude" or re.search(r"claude-code/cli\.m?js$", a):
+            return "claude", argv[i + 1:]
+        if b in ("codex", "codex.js") or re.search(r"@openai/codex/bin/codex(\.m?js)?$", a):
+            return "codex", argv[i + 1:]
+    if argv and os.path.basename(argv[0]).lstrip("-") in SHELLS:
+        return "shell", argv[1:]
+    return "other", argv
+
+
+def analyse(pane, root, table, kids, bt, tck):
+    queue = [root]
+    while queue:
+        pid = queue.pop(0)
+        info = table.get(pid)
+        if info:
+            kind, args = classify(info["argv"])
+            if kind in ("claude", "codex"):
+                pane.update(kind=kind, argv=args, pid=pid, start=bt + info["start"] / float(tck))
+                try:
+                    pane["proc_cwd"] = os.readlink("/proc/%d/cwd" % pid)
+                except OSError:
+                    pane["proc_cwd"] = pane["cwd"]
+                return
+        queue.extend(sorted(kids.get(pid, [])))
+    info = table.get(root)
+    if not info:
+        return
+    kind, _ = classify(info["argv"])
+    if kind != "shell":
+        pane.update(kind="other", argv=info["argv"])
+        return
+    children = [c for c in kids.get(root, []) if c in table]
+    if children:
+        fg = max(children, key=lambda c: table[c]["start"])
+        pane.update(kind="other", argv=table[fg]["argv"])
+
+
+def claude_home():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def hook_dir():
+    return os.path.expanduser(os.environ.get("REVIVE_HOOK_DIR", "~/.local/state/revive/claude"))
+
+
+def assign(panes, candidates_for, total_in_cwd, used):
+    """Give each pane a session id: one pane in a folder = 'match', several = 'guess'."""
+    groups = {}
+    for p in panes:
+        groups.setdefault(p["proc_cwd"], []).append(p)
+    for cwd, ps in groups.items():
+        earliest = min(p["start"] for p in ps) - 5
+        files = [(m, sid) for m, sid in candidates_for(cwd, earliest) if sid not in used]
+        files.sort(reverse=True)
+        ps.sort(key=lambda p: p["start"], reverse=True)
+        how = "match" if len(ps) == 1 else "guess"
+        for p, (_, sid) in zip(ps, files):
+            p["resume"] = {"id": sid, "how": how}
+            used.add(sid)
+        for p in ps:
+            if "resume" not in p:
+                alone = total_in_cwd.get(cwd, 0) == 1
+                p["resume"] = {"id": None, "how": "continue" if alone else "fresh"}
+
+
+def claude_candidates(cwd, since):
+    d = os.path.join(claude_home(), "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd))
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        m = UUID.match(n)
+        if m and n.endswith(".jsonl"):
+            mt = os.path.getmtime(os.path.join(d, n))
+            if mt >= since:
+                out.append((mt, m.group(0)))
+    return out
+
+
+def codex_candidates(cwd, since):
+    out = []
+    for dirpath, _, names in os.walk(os.path.join(codex_home(), "sessions")):
+        for n in names:
+            if not (n.startswith("rollout-") and n.endswith(".jsonl")):
+                continue
+            path = os.path.join(dirpath, n)
+            try:
+                mt = os.path.getmtime(path)
+                if mt < since:
+                    continue
+                with open(path) as f:
+                    head = f.read(8192)
+            except OSError:
+                continue
+            m = re.search(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', head)
+            ids = UUID.findall(n)
+            if m and ids and json.loads('"%s"' % m.group(1)) == cwd:
+                out.append((mt, ids[-1]))
+    return out
+
+
+def resolve_ids(panes):
+    claudes = [p for p in panes if p["kind"] == "claude"]
+    codexes = [p for p in panes if p["kind"] == "codex"]
+    used = set()
+    for p in claudes:
+        f = os.path.join(hook_dir(), "%d.json" % p["pid"])
+        try:
+            if os.path.getmtime(f) >= p["start"] - 2:
+                with open(f) as fh:
+                    sid = json.load(fh).get("session_id")
+                if sid:
+                    p["resume"] = {"id": sid, "how": "hook"}
+                    used.add(sid)
+        except (OSError, ValueError):
+            pass
+    # one-shot runs (claude -p, codex exec) and subcommands are never resumed: keep them out
+    claudes = [p for p in claudes if not parse_claude(p["argv"])["sub"] and not parse_claude(p["argv"])["headless"]]
+    codexes = [p for p in codexes if not parse_codex(p["argv"])["sub"]]
+    for group, cands in ((claudes, claude_candidates), (codexes, codex_candidates)):
+        total = {}
+        for p in group:
+            total[p["proc_cwd"]] = total.get(p["proc_cwd"], 0) + 1
+        assign([p for p in group if "resume" not in p], cands, total, used)
+
+
+def probe(opts):
+    snap = {"v": 1, "node": node(), "boot_id": boot_id(), "taken": time.time(),
+            "sessions": []}
+    p = run(tmux_cmd(opts, "list-panes", "-a", "-F", FMT))
+    if p.returncode:
+        snap["tmux"] = "no server"
+        return snap
+    table = proc_table()
+    kids = {}
+    for pid, info in table.items():
+        kids.setdefault(info["ppid"], []).append(pid)
+    bt, tck = btime(), os.sysconf("SC_CLK_TCK")
+    skip = set(opts.get("exclude") or [])
+    sessions, panes = {}, []
+    for line in p.stdout.splitlines():
+        f = line.split(SEP)
+        if len(f) != 9 or f[0] in skip:
+            continue
+        sname, widx, wname, layout, wact, pidx, ppid, cwd, pact = f
+        s = sessions.setdefault(sname, {"name": sname, "windows": {}})
+        w = s["windows"].setdefault(widx, {"index": int(widx), "name": wname, "layout": layout,
+                                           "active": wact == "1", "panes": []})
+        pane = {"index": int(pidx), "cwd": cwd, "active": pact == "1", "kind": "shell", "argv": []}
+        analyse(pane, int(ppid), table, kids, bt, tck)
+        w["panes"].append(pane)
+        panes.append(pane)
+    resolve_ids(panes)
+    for s in sessions.values():
+        s["windows"] = sorted(s["windows"].values(), key=lambda w: w["index"])
+        for w in s["windows"]:
+            w["panes"].sort(key=lambda x: x["index"])
+        snap["sessions"].append(s)
+    return snap
+
+
+# ---------------------------------------------------------------- host side: apply
+
+def parse_claude(args):
+    out, headless, i = [], False, 0
+    if args and args[0] in CLAUDE_SUBS:
+        return {"sub": args[0], "args": args, "headless": False}
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if a in ("-p", "--print"):
+            headless = True
+        elif a in ("-c", "--continue") or a.startswith(("--resume=", "--session-id=")):
+            pass
+        elif a in ("-r", "--resume", "--session-id"):
+            if nxt is not None and (a == "--session-id" or not nxt.startswith("-")):
+                i += 1
+        elif a in CLAUDE_VAL and nxt is not None:
+            out += [a, nxt]
+            i += 1
+        elif a.startswith("-"):
+            out.append(a)
+        # anything else is the opening prompt: dropped, the resumed session has it
+        i += 1
+    return {"sub": None, "args": out, "headless": headless}
+
+
+def parse_codex(args):
+    out, i, sub = [], 0, None
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if a in CODEX_VAL and nxt is not None:
+            out += [a, nxt]
+            i += 1
+        elif a == "--last":
+            pass
+        elif a.startswith("-"):
+            out.append(a)
+        elif sub is None and not out and a in CODEX_NONINT:
+            return {"sub": a, "args": args}
+        elif sub is None and a in ("resume", "fork"):
+            sub = a
+            if nxt is not None and UUID.match(nxt):
+                i += 1
+        i += 1
+    return {"sub": None, "args": out}
+
+
+def plan_cmd(p, opts):
+    """-> (argv to type into the new pane or None, note)."""
+    kind, r = p["kind"], p.get("resume") or {}
+    claude, codex = opts.get("claude_bin") or "claude", opts.get("codex_bin") or "codex"
+    if kind == "claude":
+        c = parse_claude(p["argv"])
+        if c["sub"] == "remote-control":
+            return [claude] + p["argv"], "claude remote-control, started again"
+        if c["sub"]:
+            return None, "claude %s is not a session; not rerun" % c["sub"]
+        if c["headless"]:
+            return None, "headless claude -p; not rerun"
+        if r.get("id"):
+            return [claude, "--resume", r["id"]] + c["args"], "resume Claude %s (%s)" % (r["id"][:8], r["how"])
+        if r.get("how") == "continue":
+            return [claude, "--continue"] + c["args"], "continue the latest Claude session in this folder"
+        return [claude] + c["args"], "new Claude session (old id not found)"
+    if kind == "codex":
+        c = parse_codex(p["argv"])
+        if c["sub"]:
+            return None, "codex %s is not an interactive session; not rerun" % c["sub"]
+        if r.get("id"):
+            return [codex, "resume", r["id"]] + c["args"], "resume Codex %s (%s)" % (r["id"][:8], r["how"])
+        if r.get("how") == "continue":
+            return [codex, "resume", "--last"] + c["args"], "resume the latest Codex session"
+        return [codex] + c["args"], "new Codex session (old id not found)"
+    if kind == "other" and p.get("argv"):
+        return None, "was running: %s (not rerun)" % qjoin(p["argv"])[:120]
+    return None, "shell"
+
+
+def apply(payload):
+    opts, dry = payload.get("opts") or {}, payload.get("dry")
+    only = set(payload.get("only") or [])
+    have = run(tmux_cmd(opts, "list-sessions", "-F", "#{session_name}"))
+    existing = set(have.stdout.split()) if have.returncode == 0 else set()
+    home = os.path.expanduser("~")
+    results, rc_panes = [], []
+
+    def t(*a):
+        if dry:
+            return "%dry"
+        r = run(tmux_cmd(opts, *a))
+        if r.returncode:
+            raise RuntimeError("tmux %s: %s" % (a[0], r.stderr.strip()))
+        return r.stdout.strip()
+
+    for s in payload["sessions"]:
+        name = s["name"]
+        if only and name not in only:
+            continue
+        res = {"session": name, "panes": []}
+        results.append(res)
+        if name in existing:
+            res["status"] = "skipped: already running"
+            continue
+        try:
+            focus = None
+            for wi, w in enumerate(s["windows"]):
+                first = None
+                for pi, p in enumerate(w["panes"]):
+                    cwd = p["cwd"] if os.path.isdir(p["cwd"]) else home
+                    if wi == 0 and pi == 0:
+                        pid = t("new-session", "-d", "-s", name, "-n", w["name"], "-c", cwd,
+                                "-x", "220", "-y", "60", "-P", "-F", "#{pane_id}")
+                    elif pi == 0:
+                        pid = t("new-window", "-d", "-t", name + ":", "-n", w["name"], "-c", cwd,
+                                "-P", "-F", "#{pane_id}")
+                    else:
+                        pid = t("split-window", "-d", "-t", first, "-c", cwd, "-P", "-F", "#{pane_id}")
+                    first = first or pid
+                    argv, note = plan_cmd(p, opts)
+                    entry = {"cwd": cwd, "kind": p["kind"], "note": note}
+                    if argv:
+                        entry["cmd"] = qjoin(argv)
+                        t("send-keys", "-t", pid, "-l", entry["cmd"])
+                        t("send-keys", "-t", pid, "Enter")
+                        if p["kind"] == "claude" and opts.get("remote_control") \
+                                and "remote-control" not in argv:
+                            rc_panes.append(pid)
+                    elif p["kind"] == "other" and p.get("argv"):
+                        t("select-pane", "-t", pid, "-T", "was: " + qjoin(p["argv"])[:60])
+                    res["panes"].append(entry)
+                    if w.get("active") and p.get("active"):
+                        focus = pid
+                if len(w["panes"]) > 1 and w.get("layout"):
+                    try:
+                        t("select-layout", "-t", first, w["layout"])
+                    except RuntimeError:
+                        pass
+            if focus:
+                t("select-window", "-t", focus)
+                t("select-pane", "-t", focus)
+            res["status"] = "dry-run" if dry else "restored"
+        except RuntimeError as e:
+            res["status"] = "error: %s" % e
+    if rc_panes and not dry:
+        time.sleep(float(opts.get("rc_delay") or 8))
+        for pid in rc_panes:
+            run(tmux_cmd(opts, "send-keys", "-t", pid, "-l", "/remote-control"))
+            run(tmux_cmd(opts, "send-keys", "-t", pid, "Enter"))
+    return {"node": node(), "boot_id": boot_id(), "results": results}
+
+
+def hook_record(stdin_text):
+    """Claude SessionStart hook: write <hook_dir>/<claude pid>.json with the hook input."""
+    data = json.loads(stdin_text or "{}")
+    if not data.get("session_id"):
+        return None
+    table, pid = proc_table(), os.getppid()
+    for _ in range(6):
+        info = table.get(pid)
+        if not info:
+            break
+        if classify(info["argv"])[0] == "claude":
+            os.makedirs(hook_dir(), exist_ok=True)
+            path = os.path.join(hook_dir(), "%d.json" % pid)
+            with open(path, "w") as f:
+                json.dump({"session_id": data["session_id"], "cwd": data.get("cwd")}, f)
+            return path
+        pid = info["ppid"]
+    return None
+
+
+# ---------------------------------------------------------------- controller (VM side)
+
+def load_cfg(path):
+    cp = configparser.ConfigParser(strict=False, interpolation=None)
+    cp.read(path)
+    s = cp["revive"] if cp.has_section("revive") else {}
+
+    def lst(k, d=""):
+        return [x.strip() for x in s.get(k, d).replace("\n", ",").split(",") if x.strip()]
+
+    state = s.get("state_dir", "")
+    if not state:
+        base = "/var/lib/stackwatch"
+        state = os.path.join(base, "revive") if os.access(base, os.W_OK) \
+            else os.path.expanduser("~/.local/state/stackwatch/revive")
+    return {
+        "state": state,
+        "local": s.get("local", "yes").lower() in ("1", "yes", "true", "on"),
+        "hosts": lst("hosts"),
+        "auto": set(lst("auto_restore", "local")),
+        "skip": set(lst("skip")),
+        "keep": int(s.get("keep", "12")),
+        "ssh": shlex.split(os.environ.get("REVIVE_SSH") or s.get("ssh", "ssh -o BatchMode=yes -o ConnectTimeout=10")),
+        "opts": {"socket": s.get("socket", ""), "exclude": lst("exclude_sessions"),
+                 "claude_bin": s.get("claude_bin", "claude"), "codex_bin": s.get("codex_bin", "codex"),
+                 "remote_control": s.get("remote_control", "no").lower() in ("1", "yes", "true", "on"),
+                 "rc_delay": s.get("rc_delay", "8")},
+    }
+
+
+def call(cfg, host, mode, payload):
+    if host == "local":
+        return probe(payload["opts"]) if mode == "probe" else apply(payload)
+    blob = base64.b64encode(json.dumps(payload).encode()).decode()
+    with open(os.path.abspath(__file__)) as f:
+        src = f.read()
+    r = run(cfg["ssh"] + [host, "python3", "-", "_" + mode, blob], inp=src)
+    if r.returncode:
+        raise RuntimeError("%s: %s" % (host, (r.stderr.strip().splitlines() or ["ssh failed"])[-1]))
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def hdir(cfg, host):
+    d = os.path.join(cfg["state"], host)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def snapshots(cfg, host):
+    d = hdir(cfg, host)
+    out = []
+    for n in sorted(os.listdir(d)):
+        if n.endswith(".json") and n[0].isdigit():
+            try:
+                with open(os.path.join(d, n)) as f:
+                    out.append((n, json.load(f)))
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def save(cfg, host, snap):
+    d = hdir(cfg, host)
+    name = time.strftime("%Y%m%d-%H%M%S", time.gmtime(snap["taken"])) + "-%03d.json" % (int(snap["taken"] * 1000) % 1000)
+    tmp = os.path.join(d, ".tmp-" + name)
+    with open(tmp, "w") as f:
+        json.dump(snap, f, indent=1)
+    os.replace(tmp, os.path.join(d, name))
+    snaps = snapshots(cfg, host)
+    keep = {n for n, _ in snaps[-cfg["keep"]:]}
+    boots = []
+    for n, s in reversed(snaps):  # newest snapshot of each of the last 3 boots survives rotation
+        if s.get("boot_id") not in boots:
+            boots.append(s.get("boot_id"))
+            if len(boots) <= 3:
+                keep.add(n)
+    for n, _ in snaps:
+        if n not in keep:
+            os.remove(os.path.join(d, n))
+    return name
+
+
+def marker(cfg, host, boot):
+    return os.path.join(hdir(cfg, host), "restored-%s" % boot)
+
+
+def pick(cfg, host, current_boot, frm=None):
+    snaps = snapshots(cfg, host)
+    if not snaps:
+        return None, None
+    if frm:
+        if os.path.isfile(frm):
+            with open(frm) as f:
+                return frm, json.load(f)
+        i = int(frm)
+        return snaps[-i] if i > 0 else snaps[i]
+    now = [x for x in snaps if x[1].get("boot_id") == current_boot]
+    before = [x for x in snaps if x[1].get("boot_id") != current_boot]
+    if before and not os.path.exists(marker(cfg, host, current_boot)) \
+            and not any(s.get("sessions") for _, s in now):
+        return before[-1]
+    full = [x for x in snaps if x[1].get("sessions")]
+    return (full or snaps)[-1]
+
+
+def log(cfg, line):
+    os.makedirs(cfg["state"], exist_ok=True)
+    with open(os.path.join(cfg["state"], "revive.log"), "a") as f:
+        f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), line))
+
+
+def describe(snap):
+    lines = []
+    for s in snap.get("sessions", []):
+        lines.append("  %s" % s["name"])
+        for w in s["windows"]:
+            for p in w["panes"]:
+                argv, note = plan_cmd(p, {})
+                lines.append("    %s.%s  %-6s %s  %s" % (w["index"], p["index"], p["kind"], p["cwd"],
+                                                         ("-> " + qjoin(argv)) if argv else note))
+    return lines or ["  (no tmux sessions)"]
+
+
+def do_restore(cfg, host, snap, dry=False, only=None, any_node=False, current=None):
+    current = current or call(cfg, host, "probe", {"opts": cfg["opts"]})
+    if snap.get("node") and current.get("node") != snap["node"] and not any_node:
+        raise RuntimeError("%s: snapshot was taken on node %s but ssh now lands on %s; "
+                           "use --any-node to restore there anyway" % (host, snap["node"], current["node"]))
+    res = call(cfg, host, "apply", {"opts": cfg["opts"], "sessions": snap["sessions"],
+                                    "dry": dry, "only": only or []})
+    if not dry:
+        with open(marker(cfg, host, current["boot_id"]), "w") as f:
+            f.write(json.dumps(res))
+        for r in res["results"]:
+            log(cfg, "restore %s %s: %s" % (host, r["session"], r["status"]))
+    return res
+
+
+def print_res(host, res):
+    for r in res["results"]:
+        print("%s/%s: %s" % (host, r["session"], r["status"]))
+        for p in r["panes"]:
+            print("    %s  %s" % (p["cwd"], p.get("cmd") or p["note"]))
+
+
+def hosts_of(cfg, given):
+    hs = given or ((["local"] if cfg["local"] else []) + cfg["hosts"])
+    out = []
+    for h in hs:
+        if h in cfg["skip"]:
+            print("%s: skipped (listed in [revive] skip)" % h, file=sys.stderr)
+        else:
+            out.append(h)
+    return out
+
+
+def tick(cfg):
+    events = []
+    for h in hosts_of(cfg, None):
+        try:
+            cur = call(cfg, h, "probe", {"opts": cfg["opts"]})
+        except (RuntimeError, ValueError) as e:
+            log(cfg, "probe failed %s" % e)
+            continue
+        snaps = snapshots(cfg, h)
+        last = snaps[-1][1] if snaps else None
+        rebooted = last is not None and last.get("boot_id") != cur["boot_id"] \
+            and not os.path.exists(marker(cfg, h, cur["boot_id"]))
+        if rebooted and last.get("sessions"):
+            if h in cfg["auto"]:
+                try:
+                    res = do_restore(cfg, h, last, current=cur)
+                    n = sum(1 for r in res["results"] if r["status"] == "restored")
+                    events.append("%s rebooted: restored %d tmux session(s)" % (h, n))
+                except RuntimeError as e:
+                    events.append("%s rebooted: restore failed: %s" % (h, e))
+                    log(cfg, "restore failed %s" % e)
+                continue  # snapshot next tick, once the restored programs are up
+            events.append("%s rebooted: run `revive restore %s` to bring back %d session(s)"
+                          % (h, h, len(last["sessions"])))
+            log(cfg, events[-1])
+        save(cfg, h, cur)
+    for e in events:
+        print(e)
+    return events
+
+
+def status(cfg):
+    out = {}
+    for h in sorted(os.listdir(cfg["state"])) if os.path.isdir(cfg["state"]) else []:
+        if not os.path.isdir(os.path.join(cfg["state"], h)):
+            continue
+        snaps = snapshots(cfg, h)
+        if not snaps:
+            continue
+        s = snaps[-1][1]
+        panes = [p for x in s["sessions"] for w in x["windows"] for p in w["panes"]]
+        marks = sorted((os.path.getmtime(os.path.join(cfg["state"], h, n)), n)
+                       for n in os.listdir(os.path.join(cfg["state"], h)) if n.startswith("restored-"))
+        out[h] = {"snapshot_age_s": int(time.time() - s["taken"]), "node": s.get("node"),
+                  "sessions": len(s["sessions"]),
+                  "claude": sum(p["kind"] == "claude" for p in panes),
+                  "codex": sum(p["kind"] == "codex" for p in panes),
+                  "last_restore": int(marks[-1][0]) if marks else None}
+    return out
+
+
+UNITS = """# /etc/systemd/system/revive.service
+[Unit]
+Description=Snapshot tmux, Claude and Codex sessions; restore them after a reboot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User={user}
+Environment=HOME={home}
+ExecStart={bin} tick
+# tmux servers started by a restore must outlive this oneshot unit
+KillMode=process
+
+# /etc/systemd/system/revive.timer
+[Unit]
+Description=Run revive every 5 minutes and soon after boot
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # host-side entry points (piped over ssh): _probe / _apply <base64 json>
+    if argv and argv[0] in ("_probe", "_apply"):
+        payload = json.loads(base64.b64decode(argv[1]).decode()) if len(argv) > 1 else {}
+        out = probe(payload.get("opts") or {}) if argv[0] == "_probe" else apply(payload)
+        print(json.dumps(out))
+        return 0
+    if argv and argv[0] == "hook-record":
+        hook_record(sys.stdin.read())
+        return 0
+    import argparse
+    ap = argparse.ArgumentParser(prog="revive", description=__doc__.split("\n")[0])
+    ap.add_argument("--config", default=os.environ.get("STACKWATCH_CONFIG", "/etc/stackwatch/config.ini"))
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("snapshot"); p.add_argument("hosts", nargs="*")
+    p = sub.add_parser("list"); p.add_argument("host", nargs="?", default="local")
+    p = sub.add_parser("show"); p.add_argument("host", nargs="?", default="local"); p.add_argument("--from", dest="frm")
+    p = sub.add_parser("restore"); p.add_argument("host", nargs="?", default="local")
+    p.add_argument("--from", dest="frm"); p.add_argument("--only", default="")
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--any-node", action="store_true")
+    sub.add_parser("tick")
+    p = sub.add_parser("status"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("units"); p.add_argument("--user", default=os.environ.get("USER", "azureuser"))
+    p.add_argument("--bin", default="/opt/stackwatch/revive")
+    a = ap.parse_args(argv)
+    if not a.cmd:
+        ap.print_help()
+        return 2
+    if a.cmd == "units":
+        home = "/root" if a.user == "root" else "/home/" + a.user
+        print(UNITS.format(user=a.user, home=home, bin=a.bin))
+        return 0
+    cfg = load_cfg(a.config)
+    try:
+        if a.cmd == "snapshot":
+            for h in hosts_of(cfg, a.hosts):
+                snap = call(cfg, h, "probe", {"opts": cfg["opts"]})
+                save(cfg, h, snap)
+                print("%s: %d session(s) saved" % (h, len(snap["sessions"])))
+        elif a.cmd == "list":
+            snaps = snapshots(cfg, a.host)
+            for i, (n, s) in enumerate(reversed(snaps), 1):
+                print("%2d  %s  node=%s boot=%s  %d session(s)" % (i, n[:-5], s.get("node"),
+                                                                  str(s.get("boot_id"))[:8], len(s["sessions"])))
+        elif a.cmd == "show":
+            cur = call(cfg, a.host, "probe", {"opts": cfg["opts"]})
+            n, s = pick(cfg, a.host, cur["boot_id"], a.frm)
+            if not s:
+                print("no snapshots for %s" % a.host)
+                return 1
+            print("%s (%s, node %s):" % (a.host, n, s.get("node")))
+            print("\n".join(describe(s)))
+        elif a.cmd == "restore":
+            cur = call(cfg, a.host, "probe", {"opts": cfg["opts"]})
+            n, s = pick(cfg, a.host, cur["boot_id"], a.frm)
+            if not s:
+                print("no snapshots for %s" % a.host)
+                return 1
+            only = [x for x in a.only.split(",") if x]
+            print("from %s" % n)
+            print_res(a.host, do_restore(cfg, a.host, s, a.dry_run, only, a.any_node, cur))
+        elif a.cmd == "tick":
+            tick(cfg)
+        elif a.cmd == "status":
+            st = status(cfg)
+            if a.json:
+                print(json.dumps(st))
+            else:
+                for h, v in st.items():
+                    print("%-10s %d session(s), %d claude, %d codex, snapshot %ds old%s" % (
+                        h, v["sessions"], v["claude"], v["codex"], v["snapshot_age_s"],
+                        ", last restore %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(v["last_restore"]))
+                        if v["last_restore"] else ""))
+    except RuntimeError as e:
+        print("revive: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

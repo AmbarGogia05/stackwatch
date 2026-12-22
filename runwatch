@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""runwatch: babysit training runs from the hub and turn what happens to them into
+stackwatch events.
+
+  runwatch add HOST TARGET [--name N] [--metric-regex R]
+        TARGET: a tmux session/pane (sweep, sweep:0.1), a log file (/path/train.log),
+        or a PBS job (pbs:12345)
+  runwatch rm NAME          stop watching a registered run
+  runwatch list             registered and auto-detected runs, with their state
+  runwatch poll [--json]    one pass over all hosts; prints new events
+  runwatch status --json    runs per host, for the dashboard
+
+Each poll tails every run over the existing SSH (one call per host) and reports:
+  finished      process gone, no error in the tail: last metric lines
+  crashed       traceback, CUDA OOM, NCCL error, Killed/segfault, or nonzero PBS exit
+  NaN loss      a metric line with nan/inf
+  stalled       no new output for N minutes while its GPUs sit idle
+  walltime      a PBS job within M minutes of its walltime
+Besides registered runs it picks up, on its own, long-running python/torchrun
+processes that use a GPU, and the user's running PBS jobs on PBS hosts.
+
+Read-only on the servers: it never kills, restarts or writes anything there.
+Stdlib only; the host-side probe (_probe) is Python 3.6 compatible.
+"""
+import base64
+import configparser
+import hashlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
+LAUNCHERS = {"torchrun", "accelerate", "deepspeed", "lightning"}
+PY = re.compile(r"^python(\d+(\.\d+)?)?$")
+SKIP_ARGS = re.compile(r"ipykernel|jupyter|pip\b|vscode|language.?server|http\.server|"
+                       r"stackwatch|runwatch|revive|tensorboard|wandb\b|-m\s+site")
+DEFAULT_METRIC = (r"(?i)\b(loss|train_loss|val_loss|eval_loss|acc|accuracy|val_acc|f1|ndcg\S*|"
+                  r"mrr\S*|recall\S*|bleu|wer|cer|ppl|perplexity|reward)\b\s*[:=]?\s*"
+                  r"([-+]?(\d+\.?\d*([eE][-+]?\d+)?|nan|inf|-inf))")
+ERRORS = [  # (reason, pattern), first match wins
+    ("CUDA out of memory", re.compile(r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED")),
+    ("NCCL error", re.compile(r"NCCL (error|WARN.*(timeout|Timeout))|ncclInternalError|ncclSystemError|"
+                              r"ncclUnhandledCudaError|Watchdog caught collective operation timeout")),
+    ("CUDA error", re.compile(r"CUDA error:|device-side assert triggered|illegal memory access")),
+    ("killed (out of RAM?)", re.compile(r"^\s*Killed\s*$|oom-kill|Out of memory: Killed process")),
+    ("segfault", re.compile(r"Segmentation fault|core dumped")),
+    ("child process failed", re.compile(r"ChildFailedError|exitcode\s*:\s*[1-9]")),
+    ("Python exception", re.compile(r"^Traceback \(most recent call last\)")),
+]
+
+
+def run(cmd, inp=None, timeout=60):
+    try:
+        return subprocess.run(cmd, input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+
+
+# ---------------------------------------------------------------- host side
+
+def proc_table():
+    t, me = {}, os.getuid()
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            uid = os.stat("/proc/" + d).st_uid
+            with open("/proc/%s/stat" % d) as f:
+                st = f.read()
+            rest = st[st.rindex(")") + 2:].split()
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                raw = f.read().rstrip(b"\0")
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0")] if raw else []
+            t[int(d)] = {"ppid": int(rest[1]), "start": int(rest[19]), "argv": argv, "mine": uid == me}
+        except (OSError, ValueError, IndexError):
+            continue
+    return t
+
+
+def boot_time():
+    try:
+        with open("/proc/stat") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def trainish(argv):
+    """A python/launcher process running a script or module (not a REPL, notebook, tool)."""
+    if not argv:
+        return False
+    b = os.path.basename(argv[0])
+    if b in LAUNCHERS:
+        return True
+    if not PY.match(b):
+        return False
+    rest = argv[1:]
+    if rest and os.path.basename(rest[0]) in LAUNCHERS:
+        return True
+    if SKIP_ARGS.search(" ".join(os.path.basename(a) for a in argv)):
+        return False
+    return any(a.endswith(".py") or a == "-m" for a in rest)
+
+
+def is_shell(argv):
+    return bool(argv) and os.path.basename(argv[0]).lstrip("-") in SHELLS
+
+
+def descendants(kids, pid):
+    out, q = [], [pid]
+    while q:
+        p = q.pop()
+        for c in kids.get(p, []):
+            out.append(c)
+            q.append(c)
+    return out
+
+
+def tail_file(path, n):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            data = f.read().decode("utf-8", "replace")
+        st = os.stat(path)
+        return data.splitlines()[-n:], st.st_mtime
+    except OSError:
+        return None, None
+
+
+def fd_target(pid, fd):
+    try:
+        p = os.readlink("/proc/%d/fd/%d" % (pid, fd))
+        return p if p.startswith("/") and os.path.isfile(p) else None
+    except OSError:
+        return None
+
+
+def writers_of(path, table):
+    out = []
+    for pid, info in table.items():
+        if not info["mine"]:
+            continue
+        try:
+            for fd in os.listdir("/proc/%d/fd" % pid):
+                try:
+                    if os.readlink("/proc/%d/fd/%s" % (pid, fd)) == path:
+                        out.append(pid)
+                        break
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return out
+
+
+def tmux_panes():
+    r = run(["tmux", "list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}|#{pane_pid}|#{pane_active}|#{window_active}"])
+    panes = []
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            f = line.split("|")
+            if len(f) == 4 and f[1].isdigit():
+                panes.append({"target": f[0], "pid": int(f[1]), "active": f[2] == "1" and f[3] == "1"})
+    return panes
+
+
+def nvidia():
+    q = run(["nvidia-smi", "--query-gpu=index,uuid,utilization.gpu,memory.used",
+             "--format=csv,noheader,nounits"], timeout=20)
+    if q.returncode:
+        return None
+    gpus = {}
+    for line in q.stdout.splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if len(f) >= 4:
+            try:
+                gpus[f[1]] = {"index": int(f[0]), "util": float(f[2])}
+            except ValueError:
+                pass
+    a = run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"], timeout=20)
+    apps = {}
+    for line in a.stdout.splitlines() if a.returncode == 0 else []:
+        f = [x.strip() for x in line.split(",")]
+        if len(f) >= 2 and f[1].isdigit():
+            apps.setdefault(int(f[1]), []).append(f[0])
+    return {"gpus": gpus, "apps": apps}
+
+
+def gpu_use(pids, gpu):
+    if not gpu:
+        return None
+    uuids = sorted({u for p in pids for u in gpu["apps"].get(p, [])})
+    return [{"index": gpu["gpus"][u]["index"], "util": gpu["gpus"][u]["util"]} for u in uuids if u in gpu["gpus"]]
+
+
+def hms(s):
+    try:
+        parts = [int(x) for x in str(s).split(":")]
+    except ValueError:
+        return None
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return parts[-3] * 3600 + parts[-2] * 60 + parts[-1]
+
+
+def pbs_jobs(ids, history=False):
+    if not ids:
+        return {}
+    r = run(["qstat"] + (["-x"] if history else []) + ["-f", "-F", "json"] + list(ids), timeout=40)
+    try:
+        jobs = json.loads(r.stdout or "{}").get("Jobs", {})
+    except ValueError:
+        return {}
+    out = {}
+    for jid, j in jobs.items():
+        outp = str(j.get("Output_Path", ""))
+        out[jid.split(".")[0]] = {
+            "id": jid.split(".")[0], "name": j.get("Job_Name", jid), "state": j.get("job_state"),
+            "limit": hms((j.get("Resource_List") or {}).get("walltime", "")),
+            "used": hms((j.get("resources_used") or {}).get("walltime", "")),
+            "exit": j.get("Exit_status"), "output": outp.split(":", 1)[-1] if outp else None}
+    return out
+
+
+def probe(p):
+    n = int(p.get("lines") or 60)
+    table = proc_table()
+    kids = {}
+    for pid, info in table.items():
+        kids.setdefault(info["ppid"], []).append(pid)
+    bt, tck = boot_time(), os.sysconf("SC_CLK_TCK")
+    now = time.time()
+    gpu = nvidia()
+    panes = tmux_panes()
+    pane_of = {x["pid"]: x["target"] for x in panes}
+
+    def age(pid):
+        return now - (bt + table[pid]["start"] / float(tck))
+
+    def pane_for(pid):
+        seen = 0
+        while pid in table and seen < 50:
+            if pid in pane_of:
+                return pane_of[pid]
+            pid, seen = table[pid]["ppid"], seen + 1
+        return None
+
+    def capture(target):
+        r = run(["tmux", "capture-pane", "-p", "-J", "-t", target, "-S", "-%d" % n])
+        if r.returncode:
+            return None
+        lines = r.stdout.rstrip("\n").splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return lines[-n:]
+
+    def run_pids(root):
+        """Topmost non-shell processes under a pane shell (or the root itself)."""
+        if root in table and not is_shell(table[root]["argv"]):
+            return [root]
+        return [c for c in kids.get(root, []) if c in table]
+
+    out = {"node": socket.gethostname(), "now": now, "targets": {}, "procs": [], "pbs": {},
+           "has_gpu": gpu is not None}
+    want_pbs = set()
+    for t in p.get("targets") or []:
+        o = {"alive": None, "tail": None, "pids": []}
+        if t["type"] == "tmux":
+            tgt = t["target"]
+            r = run(["tmux", "display-message", "-p", "-t", tgt, "#{pane_pid}"])
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                o["pids"] = run_pids(int(r.stdout.strip()))
+                o["alive"] = bool(o["pids"])
+                o["tail"] = capture(tgt)
+            else:
+                o["alive"] = False
+                o["gone"] = "tmux target not found"
+        elif t["type"] == "log":
+            path = os.path.expanduser(t["target"])
+            o["tail"], o["mtime"] = tail_file(path, n)
+            if t.get("pid"):
+                o["pids"] = [t["pid"]] if t["pid"] in table else []
+                o["alive"] = bool(o["pids"])
+            else:
+                o["pids"] = writers_of(path, table)
+                o["alive"] = True if o["pids"] else None
+        elif t["type"] == "pid":
+            pid = t["pid"]
+            o["pids"] = [pid] if pid in table and table[pid]["argv"] == t.get("argv", table[pid]["argv"]) else []
+            o["alive"] = bool(o["pids"])
+            if t.get("log"):
+                o["tail"], o["mtime"] = tail_file(t["log"], n)
+            elif t.get("pane"):
+                o["tail"] = capture(t["pane"])
+        elif t["type"] == "pbs":
+            want_pbs.add(t["target"])
+        allp = o["pids"] + [d for x in o["pids"] for d in descendants(kids, x)]
+        o["gpu"] = gpu_use(allp, gpu)
+        out["targets"][t["id"]] = o
+
+    if p.get("auto") and gpu:
+        known = set()
+        for o in out["targets"].values():  # already watched (registered or earlier auto) runs
+            for x in o["pids"]:
+                known.add(x)
+                known.update(descendants(kids, x))
+        cands = [pid for pid, i in table.items()
+                 if i["mine"] and trainish(i["argv"]) and pid not in known
+                 and age(pid) >= float(p.get("min_age") if p.get("min_age") is not None else 600)]
+        cset = set(cands)
+        for pid in cands:
+            anc, x = False, table[pid]["ppid"]
+            while x in table:
+                if x in cset:
+                    anc = True
+                    break
+                x = table[x]["ppid"]
+            if anc:
+                continue
+            tree = [pid] + descendants(kids, pid)
+            use = gpu_use(tree, gpu)
+            if not use:
+                continue
+            log = fd_target(pid, 1) or fd_target(pid, 2)
+            pane = None if log else pane_for(pid)
+            out["procs"].append({"pid": pid, "argv": table[pid]["argv"], "age": int(age(pid)),
+                                 "log": log, "pane": pane, "gpu": use})
+
+    if p.get("pbs") and run(["qstat", "--version"]).returncode != 127:
+        me = os.environ.get("USER") or ""
+        r = run(["qselect", "-u", me, "-s", "R"] if me else ["qselect", "-s", "R"])
+        running = [x.split(".")[0] for x in r.stdout.split()] if r.returncode == 0 else []
+        jobs = pbs_jobs(sorted(set(running) | want_pbs))
+        gone = [j for j in (set(p.get("pbs_watch") or []) | want_pbs) if j not in jobs or jobs[j]["state"] in ("F", "E")]
+        hist = pbs_jobs(gone, history=True)
+        for jid, j in list(jobs.items()) + list(hist.items()):
+            j["running"] = j["state"] == "R"
+            if j.get("output"):
+                j["tail"], j["mtime"] = tail_file(os.path.expanduser(j["output"]), n)
+            out["pbs"][jid] = j
+        for jid in gone:
+            out["pbs"].setdefault(jid, {"id": jid, "running": False, "state": "gone"})
+    return out
+
+
+# ---------------------------------------------------------------- analysis (hub side)
+
+def new_lines(old, new):
+    if not new:
+        return []
+    if not old:
+        return list(new)
+    for k in (3, 2, 1):
+        if len(old) >= k:
+            anchor = old[-k:]
+            for i in range(len(new) - k, -1, -1):
+                if new[i:i + k] == anchor:
+                    return new[i + k:]
+    return list(new)
+
+
+def find_error(lines):
+    for reason, pat in ERRORS:
+        for i in range(len(lines) - 1, -1, -1):
+            if pat.search(lines[i]):
+                return reason, i
+    return None, None
+
+
+def error_context(lines, i):
+    """The error line and up to 4 lines before it; a traceback runs to its final exception line."""
+    end = i
+    if lines[i].startswith("Traceback"):
+        j = i + 1
+        while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
+            j += 1
+        end = min(j, len(lines) - 1)
+    else:
+        for j in range(i + 1, min(i + 15, len(lines))):
+            if re.match(r"^[\w.]+(Error|Exception)\b", lines[j]):
+                end = j
+    return [l for l in lines[max(0, end - 4):end + 1] if l.strip()][-5:]
+
+
+def metric_lines(lines, rx):
+    hits = [l for l in lines if rx.search(l)]
+    return (hits or [l for l in lines if l.strip()])[-5:]
+
+
+def nan_lines(lines, rx):
+    out = []
+    for l in lines:
+        for m in rx.finditer(l):
+            if m.group(2).lower().lstrip("+-") in ("nan", "inf"):
+                out.append(l)
+                break
+    return out
+
+
+def short(argv):
+    for a in argv[1:]:
+        if a.endswith(".py"):
+            return os.path.basename(a)
+    if "-m" in argv and argv.index("-m") + 1 < len(argv):
+        return argv[argv.index("-m") + 1]
+    return os.path.basename(argv[0]) if argv else "?"
+
+
+def mins(s):
+    return "%d min" % round(s / 60.0) if s < 5400 else "%.1f h" % (s / 3600.0)
+
+
+class Ctx(object):
+    def __init__(self, cfg, now):
+        self.cfg, self.now, self.events = cfg, now, []
+
+    def emit(self, run_, key, kind, title, body_lines):
+        if key in run_.setdefault("emitted", []):
+            return
+        run_["emitted"].append(key)
+        e = {"ts": int(self.now), "kind": kind, "cluster": run_["host"], "job": run_["id"],
+             "run": run_["name"], "source": "runwatch", "title": title,
+             "body": "\n".join(l[:200] for l in body_lines)}
+        if self.cfg["dashboard_url"]:
+            e["actions"] = [{"action": "view", "label": "Dashboard", "url": self.cfg["dashboard_url"]}]
+        self.events.append(e)
+
+
+def analyse(ctx, r, obs, exit_status=None, walltime=None):
+    """Update one run's state from one observation; emit events."""
+    cfg, now = ctx.cfg, ctx.now
+    rx = re.compile(r.get("regex") or cfg["metric_regex"])
+    tail = obs.get("tail") or []
+    fresh = new_lines(r.get("last_tail"), tail)
+    digest = hashlib.sha1("\n".join(tail).encode()).hexdigest() if tail else None
+    if digest != r.get("last_hash") or (obs.get("mtime") and obs["mtime"] != r.get("last_mtime")):
+        r["last_hash"], r["last_change"] = digest, now
+        r.pop("stall_since", None)
+        r["emitted"] = [k for k in r.get("emitted", []) if k != "stalled"]
+    r["last_tail"], r["last_mtime"] = tail, obs.get("mtime")
+    r.setdefault("last_change", now)
+    name, host = r["name"], r["host"]
+    alive = obs.get("alive")
+    if alive:
+        r["seen_alive"] = True
+        r["gpu"] = obs.get("gpu")
+    bad = nan_lines(fresh, rx)
+    if bad:
+        ctx.emit(r, "nan", "warn", "⚠️ NaN loss in %s on %s" % (name, host), bad[-5:])
+
+    ended = alive is False and r.get("seen_alive") and not r.get("ended")
+    if ended:
+        r["ended"] = now
+        reason, i = find_error(tail)
+        if exit_status not in (None, 0, "0") and not reason:
+            reason = "exit status %s" % exit_status
+        if reason:
+            body = error_context(tail, i) if i is not None else [l for l in tail if l.strip()][-5:]
+            if exit_status not in (None, 0, "0") and "exit status" not in reason:
+                body.append("exit status %s" % exit_status)
+            ctx.emit(r, "crashed", "fail", "❌ %s crashed on %s: %s" % (name, host, reason), body)
+        else:
+            ran = mins(now - r.get("first_seen", now))
+            ctx.emit(r, "finished", "done", "🏁 %s finished on %s after %s" % (name, host, ran),
+                     metric_lines(tail, rx))
+        return
+
+    if alive:
+        reason, i = find_error(fresh)
+        if reason and reason != "Python exception":  # a stray traceback in a live run is often benign
+            ctx.emit(r, "err:" + reason, "warn", "⚠️ %s on %s logged a %s (still running)" % (name, host, reason),
+                     error_context(fresh, i))
+        quiet = now - r["last_change"]
+        gpus = obs.get("gpu")
+        idle = gpus is not None and len(gpus) > 0 and max(g["util"] for g in gpus) <= cfg["gpu_idle_pct"]
+        if tail and quiet >= cfg["stall_s"] and (idle or (not gpus and quiet >= 2 * cfg["stall_s"])):
+            what = ("GPU %s" % ", ".join("%d: %d%%" % (g["index"], g["util"]) for g in gpus)) if gpus else "no GPU info"
+            ctx.emit(r, "stalled", "warn", "⏸ %s stalled on %s: no output for %s, %s" % (name, host, mins(quiet), what),
+                     [l for l in tail if l.strip()][-3:])
+    if walltime:
+        limit, used = walltime
+        if limit and used is not None and limit - used <= cfg["walltime_warn_s"]:
+            ctx.emit(r, "walltime", "warn", "⏳ %s on %s: %s of walltime left" % (name, host, mins(max(0, limit - used))),
+                     [l for l in tail if l.strip()][-3:] or ["walltime %s of %s used" % (used, limit)])
+
+
+# ---------------------------------------------------------------- controller
+
+def load_cfg(path):
+    cp = configparser.ConfigParser(strict=False, interpolation=None, inline_comment_prefixes=(";", "#"))
+    cp.read(path)
+    s = cp["runwatch"] if cp.has_section("runwatch") else {}
+    sw = cp["stackwatch"] if cp.has_section("stackwatch") else {}
+    hub = cp["hub"] if cp.has_section("hub") else {}
+
+    def lst(k, d=""):
+        return [x.strip() for x in s.get(k, d).replace("\n", ",").split(",") if x.strip()]
+
+    state = s.get("state_dir", "")
+    if not state:
+        state = "/var/lib/stackwatch/runwatch" if os.access("/var/lib/stackwatch", os.W_OK) \
+            else os.path.expanduser("~/.local/state/stackwatch/runwatch")
+    return {
+        "state": state,
+        "hosts": lst("hosts"),
+        "pbs_hosts": set(lst("pbs_hosts")),
+        "skip": {host.lower() for host in lst("skip")},
+        "auto": s.get("auto", "yes").lower() in ("1", "yes", "true", "on"),
+        "min_age": float(s.get("auto_min_age_min", "10")) * 60,
+        "stall_s": float(s.get("stall_min", "30")) * 60,
+        "gpu_idle_pct": float(s.get("gpu_idle_pct", "5")),
+        "walltime_warn_s": float(s.get("walltime_warn_min", "10")) * 60,
+        "lines": int(s.get("lines", "60")),
+        "metric_regex": s.get("metric_regex", DEFAULT_METRIC),
+        "dashboard_url": s.get("dashboard_url") or sw.get("public_url") or hub.get("public_url", ""),
+        "ssh": shlex.split(os.environ.get("RUNWATCH_SSH") or s.get("ssh", "ssh -o BatchMode=yes -o ConnectTimeout=10")),
+    }
+
+
+def state_path(cfg):
+    os.makedirs(cfg["state"], mode=0o700, exist_ok=True)
+    return os.path.join(cfg["state"], "state.json")
+
+
+def load_state(cfg):
+    try:
+        with open(state_path(cfg)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"runs": {}}
+
+
+def save_state(cfg, st):
+    p = state_path(cfg)
+    with open(p + ".tmp", "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(p + ".tmp", p)
+
+
+def call(cfg, host, payload):
+    if host == "local":
+        return probe(payload)
+    blob = base64.b64encode(json.dumps(payload).encode()).decode()
+    with open(os.path.abspath(__file__)) as f:
+        src = f.read()
+    r = run(cfg["ssh"] + [host, "python3", "-", "_probe", blob], inp=src, timeout=90)
+    if r.returncode:
+        raise RuntimeError("%s: %s" % (host, (r.stderr.strip().splitlines() or ["ssh failed"])[-1]))
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def parse_target(t):
+    if t.startswith("pbs:"):
+        return "pbs", t[4:].split(".")[0]
+    if t.startswith(("/", "~")) or t.endswith((".log", ".out", ".txt", ".err")):
+        return "log", t
+    return "tmux", t
+
+
+def poll(cfg):
+    st = load_state(cfg)
+    runs = st.setdefault("runs", {})
+    now = time.time()
+    ctx = Ctx(cfg, now)
+    hosts = [h for h in cfg["hosts"] if h.lower() not in cfg["skip"]]
+    hosts += [h for h in sorted({r["host"] for r in runs.values()}) if h not in hosts and h.lower() not in cfg["skip"]]
+    for host in hosts:
+        mine = {k: r for k, r in runs.items() if r["host"] == host and not r.get("ended")}
+        targets = []
+        for k, r in mine.items():
+            t = {"id": k, "type": r["type"], "target": r.get("target")}
+            if r["type"] == "pid":
+                t.update(pid=r["pid"], argv=r.get("argv"), log=r.get("log"), pane=r.get("pane"))
+            elif r["type"] == "log" and r.get("pid"):
+                t["pid"] = r["pid"]
+            targets.append(t)
+        payload = {"targets": targets, "lines": cfg["lines"], "auto": cfg["auto"], "min_age": cfg["min_age"],
+                   "pbs": host in cfg["pbs_hosts"],
+                   "pbs_watch": [r["target"] for r in mine.values() if r["type"] == "pbs"]}
+        try:
+            obs = call(cfg, host, payload)
+        except (RuntimeError, ValueError):
+            continue  # stackwatch already reports unreachable hosts; try again next poll
+        # auto-detected GPU processes
+        for p in obs.get("procs", []):
+            k = "%s:pid:%d" % (host, p["pid"])
+            if k not in runs:
+                runs[k] = {"id": k, "host": host, "type": "pid", "pid": p["pid"], "argv": p["argv"],
+                           "log": p.get("log"), "pane": p.get("pane"), "name": short(p["argv"]),
+                           "auto": True, "first_seen": now - p.get("age", 0)}
+                obs["targets"][k] = {"alive": True, "gpu": p["gpu"], "pids": [p["pid"]], "tail": None}
+                targets.append({"id": k})
+        # PBS jobs: registered ones plus the user's running jobs
+        pbs = obs.get("pbs", {})
+        for jid, j in pbs.items():
+            k = "%s:pbs:%s" % (host, jid)
+            reg = [rk for rk, r in mine.items() if r["type"] == "pbs" and r["target"] == jid]
+            if reg:
+                k = reg[0]
+            elif k not in runs:
+                if not j.get("running"):
+                    continue
+                runs[k] = {"id": k, "host": host, "type": "pbs", "target": jid, "name": j.get("name") or jid,
+                           "auto": True, "first_seen": now - (j.get("used") or 0)}
+            obs["targets"][k] = {"alive": bool(j.get("running")), "tail": j.get("tail"), "mtime": j.get("mtime")}
+            runs[k]["pbs"] = {"exit": j.get("exit"), "limit": j.get("limit"), "used": j.get("used")}
+        for k, r in list(runs.items()):
+            if r["host"] != host or r.get("ended") or k not in obs["targets"]:
+                continue
+            o = obs["targets"][k]
+            r.setdefault("first_seen", now)
+            if r["type"] == "log" and not r.get("pid") and o.get("pids"):
+                r["pid"] = o["pids"][0]  # pin the writer, so its exit is noticed
+            pb = r.get("pbs") or {}
+            if r["type"] == "pbs" and r["target"] not in pbs:
+                o = {"alive": False, "tail": r.get("last_tail")}
+            analyse(ctx, r, o, exit_status=pb.get("exit") if r["type"] == "pbs" else None,
+                    walltime=(pb.get("limit"), pb.get("used")) if r["type"] == "pbs" and o.get("alive") else None)
+            if r.get("auto") and r.get("ended"):
+                del runs[k]  # auto-detected runs are reported once, then forgotten
+        # an auto run that vanished without being seen again in this probe
+        for k, r in list(runs.items()):
+            if r["host"] == host and r.get("auto") and r["type"] == "pbs" and r["target"] not in pbs and not r.get("ended"):
+                analyse(ctx, r, {"alive": False, "tail": r.get("last_tail")})
+                del runs[k]
+    st["last_poll"] = now
+    save_state(cfg, st)
+    return ctx.events
+
+
+def cmd_add(cfg, host, target, name, regex):
+    st = load_state(cfg)
+    typ, tgt = parse_target(target)
+    name = name or (os.path.basename(tgt) if typ == "log" else tgt.split(":")[0] if typ == "tmux" else "pbs " + tgt)
+    k = "%s:%s:%s" % (host, typ, tgt)
+    st["runs"][k] = {"id": k, "host": host, "type": typ, "target": tgt, "name": name, "regex": regex or "",
+                     "first_seen": time.time()}
+    save_state(cfg, st)
+    return k
+
+
+def cmd_list(cfg):
+    st = load_state(cfg)
+    rows = []
+    for k, r in sorted(st["runs"].items()):
+        state = "ended" if r.get("ended") else "running" if r.get("seen_alive") else "waiting"
+        if r.get("stall_since") or "stalled" in r.get("emitted", []):
+            state = "stalled"
+        rows.append({"name": r["name"], "host": r["host"], "type": r["type"], "target": r.get("target") or r.get("pid"),
+                     "state": state, "auto": bool(r.get("auto")), "quiet_s": int(time.time() - r.get("last_change", time.time())),
+                     "gpu": r.get("gpu"), "last": [l for l in (r.get("last_tail") or []) if l.strip()][-1:]})
+    return rows
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "_probe":
+        payload = json.loads(base64.b64decode(argv[1]).decode()) if len(argv) > 1 else {}
+        print(json.dumps(probe(payload)))
+        return 0
+    import argparse
+    ap = argparse.ArgumentParser(prog="runwatch", description=__doc__.split("\n")[0])
+    ap.add_argument("--config", default=os.environ.get("STACKWATCH_CONFIG", "/etc/stackwatch/config.ini"))
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("add"); p.add_argument("host"); p.add_argument("target")
+    p.add_argument("--name"); p.add_argument("--metric-regex")
+    p = sub.add_parser("rm"); p.add_argument("name")
+    p = sub.add_parser("list"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("poll"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("status"); p.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if not a.cmd:
+        ap.print_help()
+        return 2
+    cfg = load_cfg(a.config)
+    if a.cmd == "add":
+        if a.host.lower() in cfg["skip"]:
+            print("runwatch: %s is in [runwatch] skip" % a.host, file=sys.stderr)
+            return 1
+        if a.metric_regex:
+            re.compile(a.metric_regex)
+        print("watching %s" % cmd_add(cfg, a.host, a.target, a.name, a.metric_regex))
+    elif a.cmd == "rm":
+        st = load_state(cfg)
+        gone = [k for k, r in st["runs"].items() if r["name"] == a.name or k == a.name]
+        for k in gone:
+            del st["runs"][k]
+        save_state(cfg, st)
+        print("removed %d" % len(gone))
+        return 0 if gone else 1
+    elif a.cmd == "poll":
+        ev = poll(cfg)
+        if a.json:
+            print(json.dumps(ev))
+        else:
+            for e in ev:
+                print(e["title"])
+                for l in e["body"].splitlines():
+                    print("    " + l)
+    elif a.cmd in ("list", "status"):
+        rows = cmd_list(cfg)
+        if a.json:
+            out = {}
+            for r in rows:
+                out.setdefault(r["host"], []).append(r)
+            print(json.dumps(out if a.cmd == "status" else rows))
+        else:
+            for r in rows:
+                print("%-8s %-22s %-8s %s%s" % (r["host"], r["name"][:22], r["state"], r["target"],
+                                                " (auto)" if r["auto"] else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

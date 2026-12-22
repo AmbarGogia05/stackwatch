@@ -62,6 +62,7 @@ VERSION = "0.10.2"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("STACKWATCH_CONFIG", os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "stackwatch", "config.ini"))
+RUNWATCH_BIN = "/opt/stackwatch/runwatch"
 STATE_DIR = os.environ.get("STACKWATCH_STATE", os.path.join(
     os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "stackwatch"))
 SNAP_DIR = os.path.join(STATE_DIR, "claude")
@@ -1224,6 +1225,7 @@ DEFAULTS = {
     "notify_macos": "true",
     "notify_start": "true",
     "notify_unreachable": "false",
+    "notify_outage": "true",
     "ntfy_topic": "",
     "ntfy_server": "https://ntfy.sh",
     "claude_warn": "80,95",
@@ -1252,6 +1254,7 @@ class Config:
         self.notify_macos = g.getboolean("notify_macos", True)
         self.notify_start = g.getboolean("notify_start", True)
         self.notify_unreachable = g.getboolean("notify_unreachable", False)
+        self.notify_outage = g.getboolean("notify_outage", True)
         self.ntfy_topic = g.get("ntfy_topic", "").strip()
         self.ntfy_server = g.get("ntfy_server", "https://ntfy.sh").rstrip("/")
         self.claude_long_turn = g.getint("claude_long_turn", 120)
@@ -2706,10 +2709,16 @@ def collect(cfg: Config, force=False, demo=False, send_notifications=False):
         snap = {"ts": int(now()), "version": VERSION, "clusters": clusters, "claude": claude,
                 "azure": azure, "events": cache.get("events", []), "configured": cfg.exists}
         events = diff_events(cfg, cache, snap)
+        if send_notifications:
+            events = merge_runwatch_events(events, poll_runwatch(cfg), cache, snap)
         snap["events"] = (snap["events"] + events)[-60:]
         write_json(cache_path, snap)
     if send_notifications and cache.get("ts"):
         notify(cfg, events)
+    elif send_notifications:
+        run_events = [e for e in events if e.get("source") == "runwatch"]
+        if run_events:
+            notify(cfg, run_events)
     return snap
 
 
@@ -2954,6 +2963,48 @@ def agent_push(cfg, once=False):
         time.sleep(cfg.agent_every)
 
 
+def poll_runwatch(cfg):
+    if not cfg.cp.has_section("runwatch"):
+        return []
+    try:
+        result = subprocess.run(
+            [RUNWATCH_BIN, "--config", cfg.path, "poll", "--json"],
+            capture_output=True, text=True, timeout=120, check=True)
+        events = json.loads(result.stdout)
+        if not isinstance(events, list) or any(
+            not isinstance(e, dict) or e.get("source") != "runwatch"
+            or e.get("kind") not in ("done", "fail", "warn")
+            or not isinstance(e.get("ts"), (int, float))
+            or any(not isinstance(e.get(k), str) for k in ("cluster", "job", "title", "body"))
+            for e in events
+        ):
+            raise ValueError("invalid runwatch event list")
+        return events
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"stackwatch: runwatch poll failed: {exc}", file=sys.stderr)
+        return []
+
+
+def merge_runwatch_events(events, runs, old, new):
+    endings = {e["job"] for e in runs if e["kind"] in ("done", "fail")}
+
+    def duplicate(event):
+        if event["kind"] not in ("done", "fail") or "job" not in event:
+            return False
+        name, jid = event["cluster"], event["job"]
+        previous = old.get("clusters", {}).get(name) or {}
+        current = new["clusters"].get(name) or {}
+        jobs = previous.get("jobs") if previous.get("ok") else previous.get("last_jobs")
+        job = next((j for j in jobs or [] if j["id"] == jid), {})
+        typ = "pid" if job.get("kind") == "proc" else "pbs" if current.get("scheduler") == "pbs" else None
+        hosts = (name, current.get("host_alias"), current.get("host"))
+        return typ is not None and any(f"{host}:{typ}:{jid}" in endings for host in hosts if host)
+
+    if endings:
+        events = [e for e in events if not duplicate(e)]
+    return events + runs
+
+
 def diff_events(cfg, old, new):
     events = []
     t = int(now())
@@ -3047,6 +3098,41 @@ def diff_events(cfg, old, new):
                                "title": f"Claude {label} limit at {int(v['pct'])}%", "resets_at": reset})
         alerts[w] = {"resets_at": prev["resets_at"] if same_window else reset, "sent": sorted(sent)}
     new["claude_alerts"] = alerts
+    return group_network_outage(cfg, old, new, events, t)
+
+
+def hub_connected(cfg):
+    """Check the ntfy endpoint when an SSH failure could be local to the hub."""
+    try:
+        url = urllib.parse.urlsplit(cfg.ntfy_server)
+        with socket.create_connection((url.hostname, url.port or (80 if url.scheme == "http" else 443)),
+                                      timeout=3):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def group_network_outage(cfg, old, new, events, t):
+    remote = {c.name for c in cfg.clusters if c.enabled and c.host not in ("local", "localhost-test")}
+    down = {name for name in remote if not new["clusters"].get(name, {}).get("ok")}
+    dropped = {name for name in down if (old.get("clusters") or {}).get(name, {}).get("ok")}
+    outage = old.get("network_outage")
+    if not outage:
+        widespread = dropped == remote or (len(dropped) >= 2 and 2 * len(dropped) >= len(remote))
+        if not dropped or not (widespread or not hub_connected(cfg)):
+            return events
+        outage = {"started": t, "servers": [], "check_connectivity": not widespread}
+
+    affected = set(outage["servers"]) | dropped
+    events = [e for e in events if e["kind"] != "net" or e["cluster"] not in affected]
+    if affected & down or (outage["check_connectivity"] and not hub_connected(cfg)):
+        new["network_outage"] = {**outage, "servers": sorted(affected)}
+    else:
+        start, end = (dt.datetime.fromtimestamp(ts).strftime("%H:%M") for ts in (outage["started"], t))
+        count = len(affected)
+        events.append({"ts": t, "kind": "outage", "cluster": "hub",
+                       "title": f"hub lost network: {count} {'server' if count == 1 else 'servers'} unreachable {start}-{end}",
+                       "body": ", ".join(sorted(affected))})
     return events
 
 
@@ -3059,27 +3145,48 @@ def event_body(event):
 
 
 def notify(cfg, events):
+    events = [e for e in events if
+              (e["kind"] != "net" or cfg.notify_unreachable) and
+              (e["kind"] != "outage" or (cfg.notify_unreachable and cfg.notify_outage))]
     for e in events:
-        if e["kind"] == "net" and not cfg.notify_unreachable:
-            continue  # VPN drops are normal on a laptop; still shown on the dashboard
         if cfg.notify_macos and sys.platform == "darwin":
             def q(s):
                 return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
             sound = "Basso" if e["kind"] in ("fail", "warn") else "Ping" if e["kind"] == "claude" else "Glass"
             script = f'display notification {q(event_body(e))} with title "stackwatch" subtitle {q(e["title"])} sound name "{sound}"'
             subprocess.run(["osascript", "-e", script], capture_output=True)
-        if cfg.ntfy_topic:
-            try:
-                req = urllib.request.Request(
-                    f"{cfg.ntfy_server}/{cfg.ntfy_topic}", data=(event_body(e) or e["title"]).encode(),
-                    headers={"Title": e["title"].encode("ascii", "ignore").decode() or "stackwatch",
-                             "Tags": {"done": "white_check_mark", "fail": "x", "warn": "warning",
-                                      "start": "arrow_forward", "claude": "robot", "gpu": "green_circle"}.get(e["kind"], "bell"),
-                             "Priority": "high" if e["kind"] in ("fail", "warn") or "needs you" in e["title"]
-                             else "default", **({"Click": cfg.public_url} if cfg.public_url else {})})
-                urllib.request.urlopen(req, timeout=8).read()
-            except Exception:
-                pass
+    if not events or not cfg.ntfy_topic:
+        return
+    tags = {"done": "white_check_mark", "fail": "x", "warn": "warning",
+            "start": "arrow_forward", "claude": "robot", "gpu": "green_circle"}
+    priority = "high" if any(e["kind"] in ("fail", "warn") or "needs you" in e["title"] for e in events) else "default"
+    if len(events) == 1:
+        title = events[0]["title"]
+        body = event_body(events[0]) or title
+    else:
+        title = f"stackwatch: {len(events)} events"
+        body = "\n\n".join(f"{e['title']}\n{detail}" if detail else e["title"]
+                           for e in events for detail in [event_body(e)])
+    dashboard = next((
+        a["url"] for e in events if isinstance(e.get("actions"), list) for a in e["actions"]
+        if isinstance(a, dict) and a.get("action") == "view" and a.get("label") == "Dashboard"
+        and isinstance(a.get("url"), str) and a["url"].isascii()
+        and a["url"].startswith(("https://", "http://"))
+        and not any(c.isspace() or c in ",;" for c in a["url"])
+    ), None)
+    try:
+        req = urllib.request.Request(
+            f"{cfg.ntfy_server}/{cfg.ntfy_topic}", data=body.encode(),
+            headers={"Title": title.encode("ascii", "ignore").decode() or "stackwatch",
+                     "Tags": ",".join(dict.fromkeys(tags.get(e["kind"], "bell") for e in events)),
+                     "Priority": priority, **({"Click": cfg.public_url} if cfg.public_url else {}),
+                     **({"Actions": f"view, Dashboard, {dashboard}"} if dashboard else {})})
+        urllib.request.urlopen(req, timeout=8).read()
+    except urllib.error.HTTPError as exc:
+        print(f"stackwatch: ntfy push failed (HTTP {exc.code})", file=sys.stderr)
+    except Exception:
+        # Request exceptions may contain the full URL, including the private topic.
+        print("stackwatch: ntfy push failed (no HTTP status)", file=sys.stderr)
 
 
 def tick(cfg, demo=False, force=True):
@@ -4049,6 +4156,7 @@ def cmd_init(args):
              "port = 8765",
              "notify_macos = true",
              "notify_start = true      ; also notify when a queued job starts",
+             "notify_outage = true     ; summarize hub outages if notify_unreachable is enabled",
              "ntfy_topic =             ; optional: push to your phone via ntfy.sh (pick a long random topic)",
              "claude_warn = 80,95      ; notify when Claude limits cross these %", ""]
     for h in (likely or ["local"]):
@@ -4219,6 +4327,9 @@ def cmd_hooks():
     ev = {"type": "command", "command": f"{exe} claude-event"}
     cfgj = {"statusLine": {"type": "command", "command": f"{exe} claude-hook"},
             "hooks": {k: [{"hooks": [dict(ev)]}] for k in ("UserPromptSubmit", "Notification", "Stop", "SessionEnd")}}
+    cfgj["hooks"]["SessionStart"] = [{"hooks": [
+        {"type": "command", "command": "if [ -x /opt/stackwatch/revive ]; then /opt/stackwatch/revive hook-record; fi"}
+    ]}]
     print(json.dumps(cfgj, indent=2))
     print(dim("""
 # `stackwatch hooks --install` adds the statusLine part for you (with a backup). For the session alerts,
@@ -6337,10 +6448,26 @@ def cmd_launchd(cfg):
 
 # ---------------------------------------------------------------------------
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "runs":
+        try:
+            os.execv(RUNWATCH_BIN, [RUNWATCH_BIN, "--config", CONFIG_PATH, *argv[1:]])
+        except OSError as e:
+            print(f"stackwatch runs: {e}", file=sys.stderr)
+            return 1
+    if argv and argv[0] == "revive":
+        binary = "/opt/stackwatch/revive"
+        try:
+            os.execv(binary, [binary, "--config", CONFIG_PATH, *argv[1:]])
+        except OSError as e:
+            print(f"stackwatch revive: {e}", file=sys.stderr)
+            return 1
     ap = argparse.ArgumentParser(prog="stackwatch", description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog="\n".join(__doc__.split("\n")[5:]))
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("revive", help="snapshot and restore tmux sessions")
+    sub.add_parser("runs", help="watch and list training runs")
     p = sub.add_parser("status"); p.add_argument("--json", action="store_true"); p.add_argument("--cached", action="store_true")
     sub.add_parser("watch")
     p = sub.add_parser("serve"); p.add_argument("--port", type=int)
